@@ -37,22 +37,20 @@ async def generate_tts(text: str, user_msg: str = "", background_tasks: Backgrou
         asyncio.create_task(save_to_drive(user_msg, text))
 
     try:
+        # 🚀 ZERO LATENCY STREAMING: সাথে সাথে রেসপন্স পাঠাবে, তাই ESP32 আর Stuck হবে না!
         communicate = edge_tts.Communicate(text, "en-US-AriaNeural", rate="-15%")
-        
         async def audio_stream():
             async for chunk in communicate.stream():
                 if chunk["type"] == "audio":
                     yield chunk["data"]
-            
-            # 🚀 THE MASTER HACK: অডিও পাঠানো শেষ হলেই সার্ভার নিজে থেকে কানেকশন কেটে দেবে!
-            # ফলে ESP32-কে আর বোকার মতো ওয়েট করতে হবে না।
-            await asyncio.sleep(0.3)
-            raise Exception("Force disconnect for Instant Mic Ready!")
 
         return StreamingResponse(
             audio_stream(),
             media_type="audio/mpeg",
-            headers={"Cache-Control": "no-cache"}
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "close"
+            }
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
