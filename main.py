@@ -1,5 +1,5 @@
 from fastapi import FastAPI, BackgroundTasks, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response
 import edge_tts
 import httpx
 import urllib.parse
@@ -14,9 +14,11 @@ app = FastAPI()
 APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbwRwNIy_Rk-bi4c2KrJGGilmBi7VJYytRkHRFLd6NaRCH9TugQ5LJ-pNX5ol0m6i7Yb/exec"
 
 async def save_to_drive(user_msg: str, ai_msg: str):
-    if not user_msg or not user_msg.strip(): return
-    system_msgs = ["System Booting", "System Status", "System Ready", "Alarm Triggered", "Audio Prompt"]
-    if user_msg in system_msgs: return
+    if not user_msg or not user_msg.strip():
+        return
+    system_msgs = ["System Booting", "System Status", "System Ready", "Alarm Triggered"]
+    if user_msg in system_msgs:
+        return
     try:
         encoded_user = urllib.parse.quote(user_msg, safe='')
         encoded_ai = urllib.parse.quote(ai_msg, safe='')
@@ -37,18 +39,20 @@ async def generate_tts(text: str, user_msg: str = "", background_tasks: Backgrou
         asyncio.create_task(save_to_drive(user_msg, text))
 
     try:
-        # 🚀 ZERO LATENCY STREAMING: সাথে সাথে রেসপন্স পাঠাবে, তাই ESP32 আর Stuck হবে না!
+        # 🚀 FIX: স্ট্রিমিংয়ের বদলে পুরো অডিও মেমোরিতে তৈরি করে সাইজ মাপা হবে
         communicate = edge_tts.Communicate(text, "en-US-AriaNeural", rate="-15%")
-        async def audio_stream():
-            async for chunk in communicate.stream():
-                if chunk["type"] == "audio":
-                    yield chunk["data"]
-
-        return StreamingResponse(
-            audio_stream(),
+        audio_bytes = bytearray()
+        
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                audio_bytes.extend(chunk["data"])
+        
+        # 🚀 MAGIC: Content-Length বলে দেওয়ায় ESP32 বাফার স্প্যাম করবে না!
+        return Response(
+            content=bytes(audio_bytes),
             media_type="audio/mpeg",
             headers={
-                "Cache-Control": "no-cache",
+                "Content-Length": str(len(audio_bytes)),
                 "Connection": "close"
             }
         )
