@@ -35,22 +35,16 @@ async def generate_tts(text: str, user_msg: str = "", background_tasks: Backgrou
         voice = "en-US-AriaNeural"
         communicate = edge_tts.Communicate(text, voice)
 
-        # 🚀 FAST CHUNK STREAMING (১ কিলোবাইট অডিও হলেই সাথে সাথে পুশ করবে)
+        # 🚀 ZERO LATENCY GENERATOR: শব্দ তৈরি হওয়ামাত্রই পুশ করবে (No Buffering)
         async def audio_stream():
-            buffer = bytearray()
             async for chunk in communicate.stream():
                 if chunk["type"] == "audio":
-                    buffer.extend(chunk["data"])
-                    if len(buffer) >= 1024:  # 1KB Chunk
-                        yield bytes(buffer)
-                        buffer.clear()
-            if buffer:
-                yield bytes(buffer)
+                    yield chunk["data"]
 
         return StreamingResponse(
             audio_stream(),
             media_type="audio/mpeg",
-            headers={"Connection": "close"} # স্ট্রিমিং শেষ হলে কানেকশন কাটবে
+            headers={"Connection": "close"} # কাজ শেষ হলে সার্ভার নিজে কানেকশন কাটবে
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
