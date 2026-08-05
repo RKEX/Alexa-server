@@ -1,5 +1,5 @@
 from fastapi import FastAPI, BackgroundTasks, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response
 import edge_tts
 import httpx
 import urllib.parse
@@ -30,38 +30,31 @@ async def save_to_drive(user_msg: str, ai_msg: str):
         logger.error(f"❌ Drive save error: {str(e)}")
 
 @app.api_route("/health", methods=["GET", "HEAD"])
-async def health_check(): 
-    return {"status": "ok"}
+async def health_check(): return {"status": "ok"}
 
 @app.get("/tts")
 async def generate_tts(text: str, user_msg: str = "", background_tasks: BackgroundTasks = None):
-    if not text: 
-        raise HTTPException(status_code=400, detail="Text required")
-    
+    if not text: raise HTTPException(status_code=400, detail="Text required")
     if user_msg and user_msg.strip():
         asyncio.create_task(save_to_drive(user_msg, text))
 
     try:
-        # 🚀 STREAMING approach - ESP32 needs this!
+        # 🚀 FIX: স্ট্রিমিংয়ের বদলে পুরো অডিও মেমোরিতে তৈরি করে সাইজ মাপা হবে
         communicate = edge_tts.Communicate(text, "en-US-AriaNeural", rate="-15%")
+        audio_bytes = bytearray()
         
-        async def audio_stream():
-            chunk_count = 0
-            async for chunk in communicate.stream():
-                if chunk["type"] == "audio":
-                    chunk_count += 1
-                    yield chunk["data"]
-            logger.info(f"📊 Streamed {chunk_count} audio chunks")
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                audio_bytes.extend(chunk["data"])
         
-        return StreamingResponse(
-            audio_stream(),
+        # 🚀 MAGIC: Content-Length বলে দেওয়ায় ESP32 বাফার স্প্যাম করবে না!
+        return Response(
+            content=bytes(audio_bytes),
             media_type="audio/mpeg",
             headers={
-                "Cache-Control": "no-cache",
+                "Content-Length": str(len(audio_bytes)),
                 "Connection": "close"
             }
         )
-        
     except Exception as e:
-        logger.error(f"❌ TTS Error: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
