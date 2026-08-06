@@ -1,5 +1,5 @@
 from fastapi import FastAPI, BackgroundTasks, HTTPException, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import Response
 import edge_tts
 import httpx
 import urllib.parse
@@ -16,7 +16,7 @@ APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbwRwNIy_Rk-bi4c2KrJGG
 async def save_to_drive(user_msg: str, ai_msg: str):
     if not user_msg or not user_msg.strip():
         return
-    system_msgs = ["System Booting", "System Status", "System Ready", "Alarm Triggered", "Audio Prompt"]
+    system_msgs = ["System Booting", "System Status", "System Ready", "Alarm Triggered"]
     if user_msg in system_msgs:
         return
     try:
@@ -30,20 +30,16 @@ async def save_to_drive(user_msg: str, ai_msg: str):
         logger.error(f"❌ Drive save error: {str(e)}")
 
 @app.api_route("/health", methods=["GET", "HEAD"])
-async def health_check(): 
-    return {"status": "ok"}
+async def health_check(): return {"status": "ok"}
 
-# ============================================================
-# 🚀 BOOT TTS - Content-Length approach (NO buffer ghosting)
-# ============================================================
-@app.get("/tts_boot")
-async def generate_tts_boot(text: str, user_msg: str = ""):
-    if not text: 
-        raise HTTPException(status_code=400, detail="Text required")
-    
-    logger.info(f"📥 BOOT TTS: '{text[:60]}...'")
-    
+@app.get("/tts")
+async def generate_tts(text: str, user_msg: str = "", background_tasks: BackgroundTasks = None):
+    if not text: raise HTTPException(status_code=400, detail="Text required")
+    if user_msg and user_msg.strip():
+        asyncio.create_task(save_to_drive(user_msg, text))
+
     try:
+        # 🚀 FIX: স্ট্রিমিংয়ের বদলে পুরো অডিও মেমোরিতে তৈরি করে সাইজ মাপা হবে
         communicate = edge_tts.Communicate(text, "en-US-AriaNeural", rate="-15%")
         audio_bytes = bytearray()
         
@@ -51,8 +47,7 @@ async def generate_tts_boot(text: str, user_msg: str = ""):
             if chunk["type"] == "audio":
                 audio_bytes.extend(chunk["data"])
         
-        logger.info(f"📊 BOOT TTS: {len(audio_bytes)} bytes sent")
-        
+        # 🚀 MAGIC: Content-Length বলে দেওয়ায় ESP32 বাফার স্প্যাম করবে না!
         return Response(
             content=bytes(audio_bytes),
             media_type="audio/mpeg",
@@ -62,42 +57,4 @@ async def generate_tts_boot(text: str, user_msg: str = ""):
             }
         )
     except Exception as e:
-        logger.error(f"❌ Boot TTS Error: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-# ============================================================
-# 🚀 REGULAR TTS - Streaming approach (for normal use)
-# ============================================================
-@app.get("/tts")
-async def generate_tts(text: str, user_msg: str = "", background_tasks: BackgroundTasks = None):
-    if not text: 
-        raise HTTPException(status_code=400, detail="Text required")
-    
-    logger.info(f"📥 REGULAR TTS: '{text[:60]}...'")
-    
-    if user_msg and user_msg.strip():
-        asyncio.create_task(save_to_drive(user_msg, text))
-
-    try:
-        communicate = edge_tts.Communicate(text, "en-US-AriaNeural", rate="-15%")
-        
-        async def audio_stream():
-            chunk_count = 0
-            async for chunk in communicate.stream():
-                if chunk["type"] == "audio":
-                    chunk_count += 1
-                    yield chunk["data"]
-            logger.info(f"📊 Streamed {chunk_count} audio chunks")
-        
-        return StreamingResponse(
-            audio_stream(),
-            media_type="audio/mpeg",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "close"
-            }
-        )
-        
-    except Exception as e:
-        logger.error(f"❌ TTS Error: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
