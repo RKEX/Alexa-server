@@ -32,6 +32,9 @@ async def save_to_drive(user_msg: str, ai_msg: str):
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health_check(): return {"status": "ok"}
 
+# ==========================================
+# 1. NORMAL TTS (Untouched, works perfectly)
+# ==========================================
 @app.get("/tts")
 async def generate_tts(text: str, user_msg: str = "", background_tasks: BackgroundTasks = None):
     if not text: raise HTTPException(status_code=400, detail="Text required")
@@ -39,7 +42,6 @@ async def generate_tts(text: str, user_msg: str = "", background_tasks: Backgrou
         asyncio.create_task(save_to_drive(user_msg, text))
 
     try:
-        # 🚀 FIX: স্ট্রিমিংয়ের বদলে পুরো অডিও মেমোরিতে তৈরি করে সাইজ মাপা হবে
         communicate = edge_tts.Communicate(text, "en-US-AriaNeural", rate="-15%")
         audio_bytes = bytearray()
         
@@ -47,7 +49,33 @@ async def generate_tts(text: str, user_msg: str = "", background_tasks: Backgrou
             if chunk["type"] == "audio":
                 audio_bytes.extend(chunk["data"])
         
-        # 🚀 MAGIC: Content-Length বলে দেওয়ায় ESP32 বাফার স্প্যাম করবে না!
+        return Response(
+            content=bytes(audio_bytes),
+            media_type="audio/mpeg",
+            headers={
+                "Content-Length": str(len(audio_bytes)),
+                "Connection": "close"
+            }
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# ==========================================
+# 2. BOOT TTS (Fully Separated & Predefined)
+# ==========================================
+@app.get("/boot_tts")
+async def generate_boot_tts():
+    # 🚀 সার্ভারেই পুরো বুট টেক্সট সেট করে দেওয়া হলো
+    boot_text = "Arc Reactor starting... Wi-Fi connected... Hardware initialized... Alexa online boss. How can I assist you today?"
+    
+    try:
+        communicate = edge_tts.Communicate(boot_text, "en-US-AriaNeural", rate="-15%")
+        audio_bytes = bytearray()
+        
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                audio_bytes.extend(chunk["data"])
+        
         return Response(
             content=bytes(audio_bytes),
             media_type="audio/mpeg",
