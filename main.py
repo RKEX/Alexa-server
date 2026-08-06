@@ -65,8 +65,8 @@ async def generate_tts(text: str, user_msg: str = "", background_tasks: Backgrou
 # ==========================================
 @app.get("/boot_tts")
 async def generate_boot_tts():
-    # 🚀 সার্ভারেই পুরো বুট টেক্সট সেট করে দেওয়া হলো
-    boot_text = "Arc Reactor starting... Wi-Fi connected... Hardware initialized... Alexa online boss. How can I assist you today?"
+    # 🚀 FIX: কথায় গ্যাপ আনার জন্য অনেকগুলো ডট দেওয়া হয়েছে
+    boot_text = "Arc Reactor starting. ... ... ... Wi-Fi connected. ... ... ... Hardware initialized. ... ... ... Alexa online boss! How can I assist you today?"
     
     try:
         communicate = edge_tts.Communicate(boot_text, "en-US-AriaNeural", rate="-15%")
