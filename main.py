@@ -61,12 +61,21 @@ async def generate_tts(text: str, user_msg: str = "", background_tasks: Backgrou
         raise HTTPException(status_code=500, detail=str(e))
 
 # ==========================================
-# 2. BOOT TTS (Fully Separated & Predefined)
+# 2. BOOT TTS (Step-by-Step implementation)
 # ==========================================
 @app.get("/boot_tts")
-async def generate_boot_tts():
-    # 🚀 FIX: কথায় গ্যাপ আনার জন্য অনেকগুলো ডট দেওয়া হয়েছে
-    boot_text = "Arc Reactor starting. ... ... ... Wi-Fi connected. ... ... ... Hardware initialized. ... ... ... Alexa online boss! How can I assist you today?"
+async def generate_boot_tts(step: int = 1):
+    # 🚀 ESP32-এর পাঠানো step অনুযায়ী নির্দিষ্ট সেন্টেন্স সিলেক্ট করা হচ্ছে
+    if step == 1:
+        boot_text = "Arc Reactor starting."
+    elif step == 2:
+        boot_text = "Wi-Fi connected."
+    elif step == 3:
+        boot_text = "Hardware initialized."
+    elif step == 4:
+        boot_text = "Alexa online boss. How can I assist you today?"
+    else:
+        boot_text = "System ready."
     
     try:
         communicate = edge_tts.Communicate(boot_text, "en-US-AriaNeural", rate="-15%")
@@ -76,6 +85,7 @@ async def generate_boot_tts():
             if chunk["type"] == "audio":
                 audio_bytes.extend(chunk["data"])
         
+        # 🚀 আপনার প্রোভাইড করা ১০০% ওয়ার্কিং মেথডটাই রাখা হলো
         return Response(
             content=bytes(audio_bytes),
             media_type="audio/mpeg",
