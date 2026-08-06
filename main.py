@@ -65,7 +65,9 @@ async def generate_tts(text: str, user_msg: str = "", background_tasks: Backgrou
 # ==========================================
 @app.get("/boot_tts")
 async def generate_boot_tts(step: int = 1):
-    # 🚀 স্টেপ অনুযায়ী বুট টেক্সট আলাদা করা হলো, যাতে ESP32 নিজের মতো গ্যাপ দিতে পারে
+    logger.info(f"🚀 Boot TTS request received — step: {step}")
+    
+    # স্টেপ অনুযায়ী বুট টেক্সট আলাদা করা হলো, যাতে ESP32 নিজের মতো গ্যাপ দিতে পারে
     if step == 1:
         boot_text = "Arc Reactor starting."
     elif step == 2:
@@ -85,6 +87,12 @@ async def generate_boot_tts(step: int = 1):
             if chunk["type"] == "audio":
                 audio_bytes.extend(chunk["data"])
         
+        if len(audio_bytes) == 0:
+            logger.error(f"❌ Boot TTS step {step}: generated 0 bytes of audio!")
+            raise HTTPException(status_code=500, detail="Empty audio generated")
+        
+        logger.info(f"✅ Boot TTS step {step}: {len(audio_bytes)} bytes generated successfully.")
+        
         return Response(
             content=bytes(audio_bytes),
             media_type="audio/mpeg",
@@ -94,4 +102,5 @@ async def generate_boot_tts(step: int = 1):
             }
         )
     except Exception as e:
+        logger.error(f"❌ Boot TTS step {step} error: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
