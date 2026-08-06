@@ -61,21 +61,12 @@ async def generate_tts(text: str, user_msg: str = "", background_tasks: Backgrou
         raise HTTPException(status_code=500, detail=str(e))
 
 # ==========================================
-# 2. BOOT TTS (Separated by Steps for Delays)
+# 2. BOOT TTS (Fully Separated & Predefined)
 # ==========================================
 @app.get("/boot_tts")
-async def generate_boot_tts(step: int = 1):
-    # 🚀 স্টেপ অনুযায়ী বুট টেক্সট আলাদা করা হলো, যাতে ESP32 নিজের মতো গ্যাপ দিতে পারে
-    if step == 1:
-        boot_text = "Arc Reactor starting."
-    elif step == 2:
-        boot_text = "Wi-Fi connected."
-    elif step == 3:
-        boot_text = "Hardware initialized."
-    elif step == 4:
-        boot_text = "Alexa online boss. How can I assist you today?"
-    else:
-        boot_text = "System ready."
+async def generate_boot_tts():
+    # 🚀 FIX: কথায় গ্যাপ আনার জন্য অনেকগুলো ডট দেওয়া হয়েছে
+    boot_text = "Arc Reactor starting. ... ... ... Wi-Fi connected. ... ... ... Hardware initialized. ... ... ... Alexa online boss! How can I assist you today?"
     
     try:
         communicate = edge_tts.Communicate(boot_text, "en-US-AriaNeural", rate="-15%")
