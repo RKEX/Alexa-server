@@ -42,7 +42,7 @@ async def generate_tts(text: str, user_msg: str = "", background_tasks: Backgrou
         asyncio.create_task(save_to_drive(user_msg, text))
 
     try:
-        communicate = edge_tts.Communicate(text, "en-US-AriaNeural", rate="-15%")
+        communicate = edge_tts.Communicate(text, "en-US-JennyNeural", rate="-15%")
         audio_bytes = bytearray()
         
         async for chunk in communicate.stream():
@@ -69,7 +69,7 @@ async def generate_boot_tts():
     boot_text = "Arc Reactor starting. ... ... ... Wi-Fi connected. ... ... ... Hardware initialized. ... ... ... Alexa online boss! How can I assist you today?"
     
     try:
-        communicate = edge_tts.Communicate(boot_text, "en-US-AriaNeural", rate="-15%")
+        communicate = edge_tts.Communicate(boot_text, "en-US-JennyNeural", rate="-15%")
         audio_bytes = bytearray()
         
         async for chunk in communicate.stream():
