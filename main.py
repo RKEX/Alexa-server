@@ -61,37 +61,23 @@ async def generate_tts(text: str, user_msg: str = "", background_tasks: Backgrou
         raise HTTPException(status_code=500, detail=str(e))
 
 # ==========================================
-# 2. BOOT TTS (Separated by Steps for Delays)
+# 2. BOOT TTS (Mirrored from Normal TTS)
 # ==========================================
 @app.get("/boot_tts")
 async def generate_boot_tts(step: int = 1):
-    logger.info(f"🚀 Boot TTS request received — step: {step}")
-    
-    # স্টেপ অনুযায়ী বুট টেক্সট আলাদা করা হলো, যাতে ESP32 নিজের মতো গ্যাপ দিতে পারে
-    if step == 1:
-        boot_text = "Arc Reactor starting."
-    elif step == 2:
-        boot_text = "Wi-Fi connected."
-    elif step == 3:
-        boot_text = "Hardware initialized."
-    elif step == 4:
-        boot_text = "Alexa online boss. How can I assist you today?"
-    else:
-        boot_text = "System ready."
+    if step == 1: text = "Arc Reactor starting."
+    elif step == 2: text = "Wi-Fi connected."
+    elif step == 3: text = "Hardware initialized."
+    elif step == 4: text = "Alexa online boss. How can I assist you today?"
+    else: text = "System ready."
     
     try:
-        communicate = edge_tts.Communicate(boot_text, "en-US-AriaNeural", rate="-15%")
+        communicate = edge_tts.Communicate(text, "en-US-AriaNeural", rate="-15%")
         audio_bytes = bytearray()
         
         async for chunk in communicate.stream():
             if chunk["type"] == "audio":
                 audio_bytes.extend(chunk["data"])
-        
-        if len(audio_bytes) == 0:
-            logger.error(f"❌ Boot TTS step {step}: generated 0 bytes of audio!")
-            raise HTTPException(status_code=500, detail="Empty audio generated")
-        
-        logger.info(f"✅ Boot TTS step {step}: {len(audio_bytes)} bytes generated successfully.")
         
         return Response(
             content=bytes(audio_bytes),
@@ -102,5 +88,4 @@ async def generate_boot_tts(step: int = 1):
             }
         )
     except Exception as e:
-        logger.error(f"❌ Boot TTS step {step} error: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
