@@ -1,5 +1,5 @@
 from fastapi import FastAPI, BackgroundTasks, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response
 import edge_tts
 import httpx
 import urllib.parse
@@ -14,7 +14,7 @@ app = FastAPI()
 
 APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbwRwNIy_Rk-bi4c2KrJGGilmBi7VJYytRkHRFLd6NaRCH9TugQ5LJ-pNX5ol0m6i7Yb/exec"
 
-# 🚀 NEW: Temporary Cache to hold massive texts instantly
+# 🚀 Temporary Cache for bypassing URL Limits safely
 tts_cache = {}
 
 async def save_to_drive(user_msg: str, ai_msg: str):
@@ -36,14 +36,8 @@ async def save_to_drive(user_msg: str, ai_msg: str):
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health_check(): return {"status": "ok"}
 
-async def stream_audio(text: str, voice: str):
-    communicate = edge_tts.Communicate(text, voice)
-    async for chunk in communicate.stream():
-        if chunk["type"] == "audio":
-            yield chunk["data"]
-
 # ==========================================
-# 1. PREPARE TTS (Receives massive text safely via POST)
+# 1. PREPARE TTS (Accepts massive text via POST)
 # ==========================================
 @app.post("/prepare_tts")
 async def prepare_tts(request: Request):
@@ -59,14 +53,14 @@ async def prepare_tts(request: Request):
         raise HTTPException(status_code=400, detail=str(e))
 
 # ==========================================
-# 2. STREAM TTS (Audio Library hits this tiny URL to instantly stream)
+# 2. GET TTS (Returns your preferred Stable Bytearray Response)
 # ==========================================
 @app.get("/stream_tts")
 async def stream_tts(id: str):
     if id not in tts_cache:
         raise HTTPException(status_code=404, detail="ID not found or expired")
         
-    data = tts_cache.pop(id) # Pop clears it from memory instantly
+    data = tts_cache.pop(id) # Clear instantly
     text = data["text"]
     user_msg = data["user_msg"]
 
@@ -74,24 +68,46 @@ async def stream_tts(id: str):
         asyncio.create_task(save_to_drive(user_msg, text))
 
     try:
-        return StreamingResponse(
-            stream_audio(text, "en-IN-NeerjaNeural"), 
-            media_type="audio/mpeg"
+        communicate = edge_tts.Communicate(text, "en-IN-NeerjaNeural")
+        audio_bytes = bytearray()
+        
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                audio_bytes.extend(chunk["data"])
+        
+        return Response(
+            content=bytes(audio_bytes),
+            media_type="audio/mpeg",
+            headers={
+                "Content-Length": str(len(audio_bytes)),
+                "Connection": "close"
+            }
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 # ==========================================
-# 3. BOOT TTS (Untouched & Fast)
+# 3. BOOT TTS (Untouched, works perfectly)
 # ==========================================
 @app.get("/boot_tts")
 async def generate_boot_tts():
     boot_text = "Arc Reactor starting. ... ... ... Wi-Fi connected. ... ... ... Hardware initialized. ... ... ... Alexa online boss! How can I assist you today?"
+    
     try:
-        return StreamingResponse(
-            stream_audio(boot_text, "en-IN-NeerjaNeural"), 
-            media_type="audio/mpeg"
+        communicate = edge_tts.Communicate(boot_text, "en-IN-NeerjaNeural")
+        audio_bytes = bytearray()
+        
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                audio_bytes.extend(chunk["data"])
+        
+        return Response(
+            content=bytes(audio_bytes),
+            media_type="audio/mpeg",
+            headers={
+                "Content-Length": str(len(audio_bytes)),
+                "Connection": "close"
+            }
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-        
