@@ -1,5 +1,5 @@
 from fastapi import FastAPI, BackgroundTasks, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response
 import edge_tts
 import httpx
 import urllib.parse
@@ -32,15 +32,8 @@ async def save_to_drive(user_msg: str, ai_msg: str):
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health_check(): return {"status": "ok"}
 
-# 🚀 NEW: Real-time Audio Streamer Generator
-async def stream_audio(text: str, voice: str):
-    communicate = edge_tts.Communicate(text, voice)
-    async for chunk in communicate.stream():
-        if chunk["type"] == "audio":
-            yield chunk["data"]
-
 # ==========================================
-# 1. NORMAL TTS (True Real-Time Streaming)
+# 1. NORMAL TTS (Untouched, works perfectly)
 # ==========================================
 @app.get("/tts")
 async def generate_tts(text: str, user_msg: str = "", background_tasks: BackgroundTasks = None):
@@ -49,24 +42,47 @@ async def generate_tts(text: str, user_msg: str = "", background_tasks: Backgrou
         asyncio.create_task(save_to_drive(user_msg, text))
 
     try:
-        # 🚀 Now using StreamingResponse to send chunks instantly to ESP32!
-        return StreamingResponse(
-            stream_audio(text, "en-IN-NeerjaNeural"), 
-            media_type="audio/mpeg"
+        communicate = edge_tts.Communicate(text, "en-IN-NeerjaNeural")
+        audio_bytes = bytearray()
+        
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                audio_bytes.extend(chunk["data"])
+        
+        return Response(
+            content=bytes(audio_bytes),
+            media_type="audio/mpeg",
+            headers={
+                "Content-Length": str(len(audio_bytes)),
+                "Connection": "close"
+            }
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 # ==========================================
-# 2. BOOT TTS (True Real-Time Streaming)
+# 2. BOOT TTS (Fully Separated & Predefined)
 # ==========================================
 @app.get("/boot_tts")
 async def generate_boot_tts():
+    # 🚀 FIX: কথায় গ্যাপ আনার জন্য অনেকগুলো ডট দেওয়া হয়েছে
     boot_text = "Arc Reactor starting. ... ... ... Wi-Fi connected. ... ... ... Hardware initialized. ... ... ... Alexa online boss! How can I assist you today?"
+    
     try:
-        return StreamingResponse(
-            stream_audio(boot_text, "en-IN-NeerjaNeural"), 
-            media_type="audio/mpeg"
+        communicate = edge_tts.Communicate(boot_text, "en-IN-NeerjaNeural")
+        audio_bytes = bytearray()
+        
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                audio_bytes.extend(chunk["data"])
+        
+        return Response(
+            content=bytes(audio_bytes),
+            media_type="audio/mpeg",
+            headers={
+                "Content-Length": str(len(audio_bytes)),
+                "Connection": "close"
+            }
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
