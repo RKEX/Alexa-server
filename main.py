@@ -14,7 +14,18 @@ app = FastAPI()
 
 APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbwRwNIy_Rk-bi4c2KrJGGilmBi7VJYytRkHRFLd6NaRCH9TugQ5LJ-pNX5ol0m6i7Yb/exec"
 
+<<<<<<< HEAD
 # 🚀 NEW: Keeps the fully generated audio ready. No 404 reconnect drops!
+=======
+# ytmusicapi client (সার্ভার স্টার্ট হওয়ার সময় একবার ইনিশিয়ালাইজ হবে)
+# নিশ্চিত করুন আপনার সার্ভারে 'oauth.json' ফাইলটি আছে ok
+try:
+    ytmusic = YTMusic("oauth.json")
+except Exception as e:
+    logger.error(f"YTMusic Auth Error: {e}")
+    ytmusic = None
+
+>>>>>>> d7d3e8f0d7ff9a62d2822c00b9a8717fffe9a382
 tts_cache = {}
 
 async def save_to_drive(user_msg: str, ai_msg: str):
