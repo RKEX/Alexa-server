@@ -18,7 +18,7 @@ app = FastAPI()
 APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbwRwNIy_Rk-bi4c2KrJGGilmBi7VJYytRkHRFLd6NaRCH9TugQ5LJ-pNX5ol0m6i7Yb/exec"
 
 # ytmusicapi client (সার্ভার স্টার্ট হওয়ার সময় একবার ইনিশিয়ালাইজ হবে)
-# নিশ্চিত করুন আপনার সার্ভারে 'oauth.json' ফাইলটি আছে
+# নিশ্চিত করুন আপনার সার্ভারে 'oauth.json' ফাইলটি আছে ok
 try:
     ytmusic = YTMusic("oauth.json")
 except Exception as e:
