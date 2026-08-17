@@ -3,3 +3,5 @@ uvicorn
 edge-tts
 httpx
 websockets
+ytmusicapi
+yt-dlp
