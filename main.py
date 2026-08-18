@@ -73,11 +73,7 @@ async def health_check(): return {"status": "ok"}
 
 
 # ==========================================
-# 🎵 MUSIC STREAMING API
-# ==========================================
-# ==========================================
-# ==========================================
-# 🎵 MUSIC STREAMING API (CLOUD FAIL-SAFE & ANTI-BOT)
+# 🎵 MUSIC STREAMING API (CLOUD FAIL-SAFE, ANTI-BOT & COOKIES)
 # ==========================================
 @app.get("/play_music")
 async def play_music(song: str="random"):
@@ -131,7 +127,7 @@ async def play_music(song: str="random"):
         if not video_id:
             raise HTTPException(status_code=404, detail="Song not found")
 
-        # 🚀 ANTI-BOT BYPASS FOR RENDER CLOUD
+        # 🚀 ANTI-BOT BYPASS FOR RENDER CLOUD (WITH COOKIES)
         ydl_opts = {
             'format': 'bestaudio[ext=m4a]/bestaudio/best',
             'quiet': True,
@@ -142,10 +138,15 @@ async def play_music(song: str="random"):
             },
             'extractor_args': {
                 'youtube': {
-                    'client': ['android', 'web']  # ট্রিক: ইউটিউব ভাববে এটা কোনো অ্যান্ড্রয়েড ফোন
+                    'client': ['android', 'ios']  # ট্রিক: ইউটিউব ভাববে এটা কোনো মোবাইল ফোন
                 }
             }
         }
+        
+        # 🚀 কুকিজ ফাইল থাকলে সেটা ব্যবহার করবে
+        if os.path.exists("cookies.txt"):
+            ydl_opts['cookiefile'] = 'cookies.txt'
+            logger.info("✅ Using cookies.txt to bypass YouTube Bot Check!")
         
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
@@ -159,11 +160,11 @@ async def play_music(song: str="random"):
     except Exception as e:
         logger.error(f"Music Error: {e}")
         raise HTTPException(status_code=500, detail=f"Extract Error: {str(e)}")
+
+
 # ==========================================
 # 🌐 WEB REMOTE ENDPOINTS (NEW)
 # ==========================================
-
-
 @app.get("/api/check_remote_command")
 async def check_remote_command():
     global current_remote_song
