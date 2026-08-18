@@ -34,6 +34,14 @@ if YOUTUBE_API_KEY:
 else:
     logger.warning("⚠️ YOUTUBE_API_KEY not found in .env file.")
 
+# Log yt-dlp version on boot — outdated yt-dlp is the #1 cause of
+# "Requested format is not available" errors, since YouTube changes
+# what each client reports almost weekly.
+try:
+    logger.info(f"ℹ️ yt-dlp version: {yt_dlp.version.__version__}")
+except Exception:
+    pass
+
 # 🚀 Keeps the fully generated audio ready
 tts_cache = {}
 
@@ -71,10 +79,93 @@ async def save_to_drive(user_msg: str, ai_msg: str):
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health_check(): return {"status": "ok"}
 
-
 # ==========================================
 # 🎵 MUSIC STREAMING API (CLOUD FAIL-SAFE, ANTI-BOT & COOKIES)
 # ==========================================
+
+
+# Ordered list of extraction strategies. Each is tried in turn until one
+# succeeds, so a "Requested format is not available" from one client/format
+# combo no longer kills the whole request — it just falls through to the
+# next strategy.
+_EXTRACTION_STRATEGIES = [
+    {
+        "name": "android client, bestaudio/best",
+        "opts": {
+            "format": "bestaudio/best",
+            "extractor_args": {"youtube": {"client": ["android"]}},
+        },
+    },
+    {
+        "name": "ios client, bestaudio/best",
+        "opts": {
+            "format": "bestaudio/best",
+            "extractor_args": {"youtube": {"client": ["ios"]}},
+        },
+    },
+    {
+        "name": "android+ios client, bestaudio[ext=m4a]/bestaudio/best",
+        "opts": {
+            "format": "bestaudio[ext=m4a]/bestaudio/best",
+            "extractor_args": {"youtube": {"client": ["android", "ios"]}},
+        },
+    },
+    {
+        "name": "web client (cookies), bestaudio/best",
+        "opts": {
+            "format": "bestaudio/best",
+            "extractor_args": {"youtube": {"client": ["web"]}},
+        },
+    },
+    {
+        "name": "default client, any format",
+        "opts": {
+            "format": "best",
+        },
+    },
+]
+
+
+def _extract_audio(video_id: str, fallback_title: str="Unknown"):
+    """
+    Try each extraction strategy in order until one returns a playable
+    audio_url. Raises the last exception if every strategy fails.
+    """
+    base_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "http_headers": {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        },
+    }
+
+    if os.path.exists("cookies.txt"):
+        base_opts["cookiefile"] = "cookies.txt"
+
+    last_error = None
+
+    for strategy in _EXTRACTION_STRATEGIES:
+        ydl_opts = {**base_opts, **strategy["opts"]}
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(
+                    f"https://www.youtube.com/watch?v={video_id}", download=False
+                )
+                audio_url = info["url"]
+                final_title = info.get("title", fallback_title)
+                logger.info(f"✅ Extraction succeeded via: {strategy['name']}")
+                return audio_url, final_title
+        except Exception as e:
+            last_error = e
+            logger.warning(f"⚠️ Extraction strategy failed [{strategy['name']}]: {e}")
+            continue
+
+    # Every strategy failed — raise the last error so the caller can report it.
+    raise last_error if last_error else RuntimeError("All extraction strategies failed")
+
+
 @app.get("/play_music")
 async def play_music(song: str="random"):
     try:
@@ -92,11 +183,11 @@ async def play_music(song: str="random"):
                 if results and 'videoId' in results[0]:
                     video_id = results[0]['videoId']
         else:
-            # ১. প্রথমে অফিশিয়াল YouTube API দিয়ে খুঁজবে (সবচেয়ে সেফ, ক্লাউডে ১০০% কাজ করবে)
+            # ১. প্রথমে অফিশিয়াল YouTube API দিয়ে খুঁজবে (সবচেয়ে সেফ, ক্লাউডে ১০০% কাজ করবে)
             if youtube_api:
                 try:
                     import html
-                    # "song" শব্দটা জুড়ে দিলে ভালো রেজাল্ট আসে
+                    # "song" শব্দটা জুড়ে দিলে ভালো রেজাল্ট আসে
                     req = youtube_api.search().list(part="snippet", maxResults=1, q=song + " song", type="video")
                     res = req.execute()
                     if res.get("items"):
@@ -106,7 +197,7 @@ async def play_music(song: str="random"):
                 except Exception as e:
                     logger.error(f"⚠️ Official API search failed in play_music: {e}")
 
-            # ২. যদি অফিশিয়াল API ফেইল করে, তাহলে ytmusicapi দিয়ে চেষ্টা করবে
+            # ২. যদি অফিশিয়াল API ফেইল করে, তাহলে ytmusicapi দিয়ে চেষ্টা করবে
             if not video_id:
                 search_results = ytmusic.search(song, filter="songs", limit=3)
                 if search_results and 'videoId' in search_results[0]:
@@ -127,32 +218,12 @@ async def play_music(song: str="random"):
         if not video_id:
             raise HTTPException(status_code=404, detail="Song not found")
 
-        # 🚀 ANTI-BOT BYPASS FOR RENDER CLOUD (WITH COOKIES)
-        ydl_opts = {
-            'format': 'bestaudio[ext=m4a]/bestaudio/best',
-            'quiet': True,
-            'no_warnings': True,
-            'noplaylist': True,
-            'http_headers': {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            },
-            'extractor_args': {
-                'youtube': {
-                    'client': ['android', 'ios']  # ট্রিক: ইউটিউব ভাববে এটা কোনো মোবাইল ফোন
-                }
-            }
-        }
-        
-        # 🚀 কুকিজ ফাইল থাকলে সেটা ব্যবহার করবে
-        if os.path.exists("cookies.txt"):
-            ydl_opts['cookiefile'] = 'cookies.txt'
-            logger.info("✅ Using cookies.txt to bypass YouTube Bot Check!")
-        
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
-            audio_url = info['url']
-            final_title = info.get('title', title)
-        
+        # 🚀 ANTI-BOT BYPASS FOR RENDER CLOUD — now tries multiple client /
+        # format combinations in order instead of a single fixed combo, so
+        # a "Requested format is not available" from one client falls
+        # through to the next instead of failing the whole request.
+        audio_url, final_title = _extract_audio(video_id, fallback_title=title)
+
         return {"success": True, "audio_url": audio_url, "title": final_title}
     
     except HTTPException:
@@ -338,8 +409,9 @@ async def serve_remote():
             .content::-webkit-scrollbar { width: 10px; }
             .content::-webkit-scrollbar-thumb { background: #444; border-radius: 5px; }
 
-            .chips-container { display: flex; gap: 12px; margin-bottom: 40px; overflow-x: auto; padding-bottom: 8px;}
+            .chips-container { display: flex; gap: 12px; margin-bottom: 40px; overflow-x: auto; padding-bottom: 8px; -webkit-overflow-scrolling: touch; touch-action: pan-x; cursor: grab; user-select: none; }
             .chips-container::-webkit-scrollbar { display: none; }
+            .chips-container:active { cursor: grabbing; }
             .chip { background-color: var(--yt-surface); border: 1px solid #333; padding: 8px 16px; border-radius: 8px; font-size: 14px; font-weight: 500; color: rgba(255,255,255,0.9); cursor: pointer; white-space: nowrap; transition: 0.2s; }
             .chip:hover { background-color: #333; }
 
@@ -355,11 +427,12 @@ async def serve_remote():
             .list-item-title { font-size: 15px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 4px; }
             .list-item-subtitle { font-size: 14px; color: var(--yt-sec); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-            .carousel { display: flex; gap: 24px; overflow-x: auto; scroll-snap-type: x mandatory; padding-bottom: 16px; margin-right: -32px; padding-right: 32px;}
+            .carousel { display: flex; gap: 24px; overflow-x: auto; scroll-snap-type: x mandatory; padding-bottom: 16px; margin-right: -32px; padding-right: 32px; -webkit-overflow-scrolling: touch; touch-action: pan-x; cursor: grab; user-select: none; }
             
             .carousel::-webkit-scrollbar { height: 8px; display: block; }
             .carousel::-webkit-scrollbar-thumb { background: #444; border-radius: 4px; }
             .carousel::-webkit-scrollbar-track { background: transparent; }
+            .carousel:active { cursor: grabbing; }
             
             .card { min-width: 200px; width: 200px; cursor: pointer; scroll-snap-align: start; }
             .card .img-wrapper { position: relative; width: 100%; aspect-ratio: 16/9; margin-bottom: 12px; border-radius: 8px; overflow: hidden;}
@@ -461,20 +534,47 @@ async def serve_remote():
         </div>
 
         <script>
+            // Wheel scroll conversion (handles both vertical and horizontal wheel/trackpad input)
             document.addEventListener('wheel', function(e) {
-                const carousel = e.target.closest('.carousel, .scroll-area');
+                const carousel = e.target.closest('.carousel, .scroll-area, .chips-container');
                 if (carousel) {
-                    const isScrollingUp = e.deltaY < 0;
-                    const isScrollingDown = e.deltaY > 0;
+                    const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+                    const isScrollingLeft = delta < 0;
+                    const isScrollingRight = delta > 0;
                     const isAtLeft = carousel.scrollLeft <= 0;
                     const isAtRight = carousel.scrollLeft >= (carousel.scrollWidth - carousel.clientWidth - 1);
                     
-                    if ((isScrollingUp && !isAtLeft) || (isScrollingDown && !isAtRight)) {
+                    if ((isScrollingLeft && !isAtLeft) || (isScrollingRight && !isAtRight)) {
                         e.preventDefault();
-                        carousel.scrollLeft += e.deltaY;
+                        carousel.scrollLeft += delta;
                     }
                 }
             }, { passive: false });
+
+            // Mouse drag-to-scroll (for users without a trackpad/horizontal wheel)
+            (function enableDragScroll() {
+                let isDown = false, startX, startScrollLeft, activeEl;
+
+                document.addEventListener('mousedown', (e) => {
+                    const el = e.target.closest('.carousel, .scroll-area, .chips-container');
+                    if (!el) return;
+                    isDown = true;
+                    activeEl = el;
+                    startX = e.pageX - el.offsetLeft;
+                    startScrollLeft = el.scrollLeft;
+                });
+
+                document.addEventListener('mousemove', (e) => {
+                    if (!isDown || !activeEl) return;
+                    e.preventDefault();
+                    const x = e.pageX - activeEl.offsetLeft;
+                    const walk = x - startX;
+                    activeEl.scrollLeft = startScrollLeft - walk;
+                });
+
+                document.addEventListener('mouseup', () => { isDown = false; activeEl = null; });
+                document.addEventListener('mouseleave', () => { isDown = false; activeEl = null; });
+            })();
 
             // Handle Real Search
             document.getElementById('search-input').addEventListener('keypress', async function (e) {
