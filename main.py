@@ -297,12 +297,56 @@ def _extract_audio(video_id: str, fallback_title: str="Unknown"):
                     f"https://www.youtube.com/watch?v={video_id}", download=False
                 )
 
-                audio_url = info.get("url")
-                if not audio_url:
-                    raise RuntimeError("yt-dlp returned no direct media URL")
+                # yt-dlp can occasionally return None or a wrapper object
+                # when a player client cannot resolve a playable stream.
+                if not info:
+                    raise RuntimeError(
+                        f"yt-dlp returned no info for strategy: {strategy['name']}"
+                    )
 
-                final_title = info.get("title", fallback_title)
-                media_ext = str(info.get("ext", "mp4")).lower()
+                # Handle an entry/playlist wrapper defensively.
+                if isinstance(info, dict) and info.get("entries"):
+                    entries = [entry for entry in info["entries"] if entry]
+                    if entries:
+                        info = entries[0]
+
+                if not isinstance(info, dict):
+                    raise RuntimeError(
+                        f"Unexpected yt-dlp result type: {type(info).__name__}"
+                    )
+
+                audio_url = info.get("url")
+
+                # If there is no top-level URL, select a playable audio format.
+                if not audio_url:
+                    formats = info.get("formats") or []
+                    audio_formats = [
+                        fmt for fmt in formats
+                        if isinstance(fmt, dict)
+                        and fmt.get("url")
+                        and (
+                            str(fmt.get("vcodec", "none")) == "none"
+                            or str(fmt.get("acodec", "none")) != "none"
+                        )
+                    ]
+
+                    if audio_formats:
+                        preferred = sorted(
+                            audio_formats,
+                            key=lambda f: (
+                                str(f.get("ext", "")) not in ("m4a", "mp4", "webm"),
+                                -(f.get("abr") or 0),
+                            ),
+                        )
+                        audio_url = preferred[0].get("url")
+
+                if not audio_url:
+                    raise RuntimeError(
+                        f"No playable audio URL returned by strategy: {strategy['name']}"
+                    )
+
+                final_title = info.get("title") or fallback_title
+                media_ext = str(info.get("ext") or "mp4").lower()
                 logger.info(
                     f"✅ Extraction succeeded via: {strategy['name']} "
                     f"({media_ext})"
