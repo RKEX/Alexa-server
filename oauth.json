@@ -1,0 +1,8 @@
+{
+ "scope": "https://www.googleapis.com/auth/youtube",
+ "token_type": "Bearer",
+ "access_token": "ya29.a0AdMD6Ehk39UoJ-ExnCLb05UxM-XQrTz5zXELvi5lMHxPpvO8Kp1pWue-SFAnWF5eRZfkruE80j4E040bibVSBVWAyyyNmvrQaJGyD-_9afTMMCLn5tLheMeQb4z-TbkqC4MklE626_qe2EO36ZtgfzZqATYmQ5feCIUaJxhG_hNdtRBRxmEHFirLnrb-knUpWnp46RkaCgYKATwSARQSFQHGX2MibtCExs6LiWXmAkffg9acAQ0206",
+ "refresh_token": "1//0gdAO2au3mNxXCgYIARAAGBASNwF-L9IrxHKtd61zRdsOV_-KSIO-jKpkpmlfKy7OWAaLuEse4K6VZN9HTsarz3XkB9iwvH1Z9XY",
+ "expires_at": 1786949655,
+ "expires_in": 604799
+}
