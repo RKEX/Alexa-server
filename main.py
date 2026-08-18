@@ -91,38 +91,47 @@ async def health_check(): return {"status": "ok"}
 # combo no longer kills the whole request — it just falls through to the
 # next strategy.
 _EXTRACTION_STRATEGIES = [
+    # These clients are currently less affected by YouTube's PO-token
+    # enforcement.  IMPORTANT: yt-dlp expects `player_client`, not `client`.
     {
-        "name": "android client, bestaudio/best",
+        "name": "android_vr (no account cookies)",
+        "use_cookies": False,
         "opts": {
             "format": "bestaudio[ext=m4a]/bestaudio/best",
-            "extractor_args": {"youtube": {"client": ["android"]}},
+            "extractor_args": {"youtube": {"player_client": ["android_vr"]}},
         },
     },
     {
-        "name": "ios client, bestaudio/best",
+        "name": "tv (no account cookies)",
+        "use_cookies": False,
         "opts": {
             "format": "bestaudio/best",
-            "extractor_args": {"youtube": {"client": ["ios"]}},
+            "extractor_args": {"youtube": {"player_client": ["tv"]}},
         },
     },
     {
-        "name": "android+ios client, bestaudio[ext=m4a]/bestaudio/best",
-        "opts": {
-            "format": "bestaudio[ext=m4a]/bestaudio/best",
-            "extractor_args": {"youtube": {"client": ["android", "ios"]}},
-        },
-    },
-    {
-        "name": "web client (cookies), bestaudio/best",
+        "name": "web_safari (cookies)",
+        "use_cookies": True,
         "opts": {
             "format": "bestaudio/best",
-            "extractor_args": {"youtube": {"client": ["web"]}},
+            "extractor_args": {"youtube": {"player_client": ["web_safari"]}},
         },
     },
     {
-        "name": "default client, any format",
+        "name": "web_embedded (no cookies)",
+        "use_cookies": False,
         "opts": {
-            "format": "best",
+            "format": "bestaudio/best",
+            "extractor_args": {"youtube": {"player_client": ["web_embedded"]}},
+        },
+    },
+    # Final authenticated web fallback.
+    {
+        "name": "web (cookies)",
+        "use_cookies": True,
+        "opts": {
+            "format": "bestaudio/best",
+            "extractor_args": {"youtube": {"player_client": ["web"]}},
         },
     },
 ]
@@ -130,43 +139,74 @@ _EXTRACTION_STRATEGIES = [
 
 def _extract_audio(video_id: str, fallback_title: str="Unknown"):
     """
-    Try each extraction strategy in order until one returns a playable
-    audio_url. Raises the last exception if every strategy fails.
+    Extract a playable audio URL using several YouTube player clients.
+
+    The important fix here is using yt-dlp's `player_client` extractor
+    argument.  The previous code used `client`, which is not the current
+    yt-dlp option and therefore did not reliably select the intended clients.
     """
+    cookie_path = os.getenv("YOUTUBE_COOKIES_FILE", "cookies.txt")
+    has_cookies = os.path.isfile(cookie_path)
+
     base_opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "nocheckcertificate": True,
         "http_headers": {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                          "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/151.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
         },
     }
-
-    if os.path.exists("cookies.txt"):
-        base_opts["cookiefile"] = "cookies.txt"
 
     last_error = None
 
     for strategy in _EXTRACTION_STRATEGIES:
         ydl_opts = {**base_opts, **strategy["opts"]}
+
+        # Do NOT pass account cookies to clients that explicitly do not
+        # support them. In particular, current yt-dlp docs note that
+        # android/ios clients do not support account cookies, and some TV
+        # clients can become DRM-only when cookies are supplied.
+        if strategy.get("use_cookies") and has_cookies:
+            ydl_opts["cookiefile"] = cookie_path
+
         try:
+            logger.info(
+                f"🎵 Trying YouTube extraction: {strategy['name']} "
+                f"(cookies={'yes' if strategy.get('use_cookies') and has_cookies else 'no'})"
+            )
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(
                     f"https://www.youtube.com/watch?v={video_id}", download=False
                 )
-                audio_url = info["url"]
+
+                audio_url = info.get("url")
+                if not audio_url:
+                    raise RuntimeError("yt-dlp returned no direct media URL")
+
                 final_title = info.get("title", fallback_title)
                 media_ext = str(info.get("ext", "mp4")).lower()
-                logger.info(f"✅ Extraction succeeded via: {strategy['name']} ({media_ext})")
+                logger.info(
+                    f"✅ Extraction succeeded via: {strategy['name']} "
+                    f"({media_ext})"
+                )
                 return audio_url, final_title, media_ext
+
         except Exception as e:
             last_error = e
-            logger.warning(f"⚠️ Extraction strategy failed [{strategy['name']}]: {e}")
+            logger.warning(
+                f"⚠️ Extraction strategy failed [{strategy['name']}]: {e}"
+            )
             continue
 
-    # Every strategy failed — raise the last error so the caller can report it.
-    raise last_error if last_error else RuntimeError("All extraction strategies failed")
+    raise last_error if last_error else RuntimeError(
+        "All YouTube extraction strategies failed"
+    )
 
 
 @app.get("/stream_music")
@@ -244,7 +284,16 @@ async def play_music(song: str="random"):
 
             # ৩. যদি সেটাও ফেইল করে, তাহলে yt-dlp এর নিজস্ব সার্চ ব্যবহার করবে
             if not video_id:
-                ydl_opts = {'format': 'bestaudio/best', 'quiet': True}
+                ydl_opts = {
+                    'format': 'bestaudio/best',
+                    'quiet': True,
+                    'noplaylist': True,
+                    'extractor_args': {
+                        'youtube': {
+                            'player_client': ['android_vr']
+                        }
+                    },
+                }
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(f"ytsearch1:{song} song", download=False)
                     if 'entries' in info and len(info['entries']) > 0:
