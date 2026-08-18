@@ -16,7 +16,7 @@ import yt_dlp
 from dotenv import load_dotenv
 from googleapiclient.discovery import build
 
-# Load environment variables from .env file
+# Load environment variables from .env file 
 load_dotenv()
 
 logging.basicConfig(level=logging.INFO)
@@ -413,7 +413,7 @@ async def play_music(song: str="random"):
                 video_id = results['tracks'][0]['videoId']
             except:
                 results = ytmusic.search("latest bollywood songs", filter="songs", limit=5)
-                if results and 'videoId' in results[0]:
+                if results and isinstance(results, list) and len(results) > 0 and 'videoId' in results[0]:
                     video_id = results[0]['videoId']
         else:
             # ১. প্রথমে অফিশিয়াল YouTube API দিয়ে খুঁজবে (সবচেয়ে সেফ, ক্লাউডে ১০০% কাজ করবে)
@@ -433,12 +433,12 @@ async def play_music(song: str="random"):
             # ২. যদি অফিশিয়াল API ফেইল করে, তাহলে ytmusicapi দিয়ে চেষ্টা করবে
             if not video_id:
                 search_results = ytmusic.search(song, filter="songs", limit=3)
-                if search_results and 'videoId' in search_results[0]:
+                if search_results and isinstance(search_results, list) and len(search_results) > 0 and 'videoId' in search_results[0]:
                     video_id = search_results[0]['videoId']
                     title = search_results[0].get('title', 'Unknown')
                     logger.info(f"✅ Found via ytmusicapi: {title} ({video_id})")
 
-            # ৩. যদি সেটাও ফেইল করে, তাহলে yt-dlp এর নিজস্ব সার্চ ব্যবহার করবে
+            # ৩. যদি সেটাও ফেইল করে, তাহলে yt-dlp এর নিজস্ব সার্চ ব্যবহার করবে (NoneType crash fix added)
             if not video_id:
                 ydl_opts = {
                     'format': 'bestaudio/best',
@@ -452,18 +452,17 @@ async def play_music(song: str="random"):
                 }
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(f"ytsearch1:{song} song", download=False)
-                    if 'entries' in info and len(info['entries']) > 0:
-                        video_id = info['entries'][0]['id']
-                        title = info['entries'][0].get('title', 'Unknown')
-                        logger.info(f"✅ Found via yt-dlp search: {title} ({video_id})")
+                    if info and isinstance(info, dict) and info.get('entries'):
+                        entry = info['entries'][0]
+                        if entry and isinstance(entry, dict):
+                            video_id = entry.get('id')
+                            title = entry.get('title', 'Unknown')
+                            logger.info(f"✅ Found via yt-dlp search: {title} ({video_id})")
 
         if not video_id:
             raise HTTPException(status_code=404, detail="Song not found")
 
-        # 🚀 ANTI-BOT BYPASS FOR RENDER CLOUD — now tries multiple client /
-        # format combinations in order instead of a single fixed combo, so
-        # a "Requested format is not available" from one client falls
-        # through to the next instead of failing the whole request.
+        # 🚀 ANTI-BOT BYPASS FOR RENDER CLOUD
         audio_url, final_title, media_ext = _extract_audio(video_id, fallback_title=title)
 
         stream_id = uuid.uuid4().hex[:12]
