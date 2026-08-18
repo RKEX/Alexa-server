@@ -117,7 +117,7 @@ async def music_status():
 APPS_SCRIPT_URL = os.getenv("APPS_SCRIPT_URL", "https://script.google.com/macros/s/AKfycbwRwNIy_Rk-bi4c2KrJGGilmBi7VJYytRkHRFLd6NaRCH9TugQ5LJ-pNX5ol0m6i7Yb/exec")
 YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY")
 
-# Initialize Official YouTube API Client try 
+# Initialize Official YouTube API Client
 youtube_api = None
 if YOUTUBE_API_KEY:
     try:
@@ -1110,4 +1110,3 @@ async def generate_boot_tts():
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-
