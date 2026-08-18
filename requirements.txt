@@ -5,3 +5,5 @@ httpx
 websockets
 ytmusicapi
 yt-dlp
+google-api-python-client
+python-dotenv

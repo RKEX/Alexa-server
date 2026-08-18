@@ -1,5 +1,6 @@
+import os
 from fastapi import FastAPI, BackgroundTasks, HTTPException, Request
-from fastapi.responses import Response
+from fastapi.responses import Response, HTMLResponse
 import edge_tts
 import httpx
 import urllib.parse
@@ -8,22 +9,41 @@ import asyncio
 import uuid
 from ytmusicapi import YTMusic
 import yt_dlp
+from dotenv import load_dotenv
+from googleapiclient.discovery import build
+
+# Load environment variables from .env file
+load_dotenv()
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = FastAPI()
 
-APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbwRwNIy_Rk-bi4c2KrJGGilmBi7VJYytRkHRFLd6NaRCH9TugQ5LJ-pNX5ol0m6i7Yb/exec"
+APPS_SCRIPT_URL = os.getenv("APPS_SCRIPT_URL", "https://script.google.com/macros/s/AKfycbwRwNIy_Rk-bi4c2KrJGGilmBi7VJYytRkHRFLd6NaRCH9TugQ5LJ-pNX5ol0m6i7Yb/exec")
+YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY")
 
-# 🚀 NEW: Keeps the fully generated audio ready. No 404 reconnect drops!
+# Initialize Official YouTube API Client
+youtube_api = None
+if YOUTUBE_API_KEY:
+    try:
+        youtube_api = build('youtube', 'v3', developerKey=YOUTUBE_API_KEY)
+        logger.info("✅ Official YouTube Data API v3 Initialized.")
+    except Exception as e:
+        logger.error(f"❌ Failed to initialize YouTube API: {e}")
+else:
+    logger.warning("⚠️ YOUTUBE_API_KEY not found in .env file.")
+
+# 🚀 Keeps the fully generated audio ready
 tts_cache = {}
 
+# 🎵 Keeps track of the song currently requested from the web remote
+current_remote_song = None
+
 # ==========================================
-# YOUTUBE MUSIC SETUP (Runs on boot) - UPDATED
+# YOUTUBE MUSIC SETUP (Runs on boot - Used for Home Data & Playback)
 # ==========================================
 try:
-    # oauth.json এর বদলে এখন browser.json ব্যবহার হচ্ছে
     ytmusic = YTMusic("browser.json")
     logger.info("✅ YouTube Music Authenticated via browser.json.")
 except Exception as e:
@@ -53,7 +73,7 @@ async def health_check(): return {"status": "ok"}
 
 
 # ==========================================
-# 🎵 MUSIC STREAMING API (NEW) - UPDATED
+# 🎵 MUSIC STREAMING API
 # ==========================================
 @app.get("/play_music")
 async def play_music(song: str="random"):
@@ -62,17 +82,16 @@ async def play_music(song: str="random"):
     
     try:
         if song.lower() == "random":
-            # লাইক করা গান থেকে প্লে করবে
             results = ytmusic.get_liked_songs(limit=10)
             video_id = results['tracks'][0]['videoId']
+        elif song.startswith("id:"):
+            video_id = song.split("id:")[1]
         else:
-            # নির্দিষ্ট গান খুঁজবে (ফিল্টার ছাড়া, যাতে কোনো গান মিস না হয়)
             search_results = ytmusic.search(song, limit=1)
             if not search_results:
                 raise HTTPException(status_code=404, detail="Song not found")
             video_id = search_results[0]['videoId']
         
-        # yt-dlp দিয়ে ডাইরেক্ট অডিও লিংক বের করা
         ydl_opts = {
             'format': 'bestaudio/best',
             'quiet': True,
@@ -87,9 +106,464 @@ async def play_music(song: str="random"):
         logger.error(f"Music Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
+# ==========================================
+# 🌐 WEB REMOTE ENDPOINTS (NEW)
+# ==========================================
+
+@app.get("/api/check_remote_command")
+async def check_remote_command():
+    global current_remote_song
+    if current_remote_song:
+        song_to_play = current_remote_song
+        current_remote_song = None
+        return {"command": "play", "video_id": song_to_play}
+    return {"command": "none"}
+
+
+@app.post("/api/remote_play")
+async def remote_play(request: Request):
+    global current_remote_song
+    data = await request.json()
+    video_id = data.get("video_id")
+    if video_id:
+        current_remote_song = video_id
+        return {"success": True, "message": "Command queued"}
+    raise HTTPException(status_code=400, detail="Missing video_id")
+
+
+# 🔍 NEW: SEARCH API FOR REMOTE USING OFFICIAL YOUTUBE API
+@app.get("/api/search_remote")
+async def search_remote(q: str):
+    if not youtube_api:
+        logger.error("YouTube API is not initialized. Check .env file.")
+        raise HTTPException(status_code=500, detail="Official YouTube API not configured in server.")
+    
+    try:
+        # Call the Official YouTube Data API v3
+        request = youtube_api.search().list(
+            part="snippet",
+            maxResults=20, # Number of results to return
+            q=q,
+            type="video" # We only want playable videos, not channels or playlists
+        )
+        response = request.execute()
+
+        formatted_songs = []
+        
+        for item in response.get("items", []):
+            try:
+                video_id = item["id"]["videoId"]
+                title = item["snippet"]["title"]
+                
+                # HTML unescape title (API sometimes returns entities like &amp;)
+                import html
+                title = html.unescape(title)
+                
+                artist_name = item["snippet"]["channelTitle"]
+                
+                # Get the best available thumbnail (medium is usually 320x180, high is 480x360)
+                thumbnails = item["snippet"]["thumbnails"]
+                thumb_url = 'https://via.placeholder.com/120'
+                if "high" in thumbnails:
+                    thumb_url = thumbnails["high"]["url"]
+                elif "medium" in thumbnails:
+                    thumb_url = thumbnails["medium"]["url"]
+                elif "default" in thumbnails:
+                    thumb_url = thumbnails["default"]["url"]
+                    
+                formatted_songs.append({
+                    "video_id": video_id,
+                    "title": title,
+                    "artist": artist_name,
+                    "thumbnail": thumb_url
+                })
+            except KeyError as e:
+                logger.error(f"Missing key in API response item: {e}")
+                continue
+
+        return {"success": True, "songs": formatted_songs}
+    
+    except Exception as e:
+        logger.error(f"Official Search Error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/home_data")
+async def get_home_data():
+    if not ytmusic:
+        raise HTTPException(status_code=500, detail="Music Auth not configured")
+    try:
+        home_sections = ytmusic.get_home(limit=6)
+        if not isinstance(home_sections, list):
+            return {"success": True, "sections": []}
+            
+        formatted_sections = []
+        for section in home_sections:
+            if not isinstance(section, dict): continue
+            sec_title = section.get('title', 'Recommended')
+            contents = section.get('contents', [])
+            if not isinstance(contents, list): continue
+                
+            formatted_songs = []
+            for item in contents:
+                if not isinstance(item, dict): continue
+                video_id = item.get('videoId')
+                if not video_id: continue
+                title = item.get('title', 'Unknown')
+                
+                artists = item.get('artists', [])
+                artist_name = artists[0].get('name', 'Unknown') if (isinstance(artists, list) and len(artists) > 0 and isinstance(artists[0], dict)) else 'Unknown'
+                    
+                thumbnails = item.get('thumbnails', [])
+                thumb_url = thumbnails[-1].get('url', '') if (isinstance(thumbnails, list) and len(thumbnails) > 0 and isinstance(thumbnails[-1], dict)) else ''
+                    
+                formatted_songs.append({
+                    "video_id": video_id,
+                    "title": title,
+                    "artist": artist_name,
+                    "thumbnail": thumb_url
+                })
+            
+            if formatted_songs:
+                formatted_sections.append({"section_title": sec_title, "songs": formatted_songs})
+                
+        return {"success": True, "sections": formatted_sections}
+    except Exception as e:
+        logger.error(f"Home Data Error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
 
 # ==========================================
-# 1. NORMAL TTS (Untouched, works perfectly)
+# 🌐 HTML WEB UI
+# ==========================================
+@app.get("/remote", response_class=HTMLResponse)
+async def serve_remote():
+    html_content = """
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>YouTube Music</title>
+        <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap" rel="stylesheet">
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@24,400,0,0" />
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,400,1,0" />
+        <style>
+            :root {
+                --yt-bg: #030303; --yt-surface: #212121; --yt-hover: #ffffff1a;
+                --yt-text: #ffffff; --yt-sec: #aaaaaa; --yt-brand: #ff0000;
+            }
+            * { box-sizing: border-box; margin: 0; padding: 0; }
+            body { font-family: 'Roboto', sans-serif; background-color: var(--yt-bg); color: var(--yt-text); display: flex; height: 100vh; overflow: hidden; }
+            
+            .sidebar { width: 240px; min-width: 240px; background-color: var(--yt-bg); display: flex; flex-direction: column; height: calc(100vh - 72px); padding: 12px; overflow-y: auto; z-index: 50; }
+            .sidebar::-webkit-scrollbar { width: 8px; }
+            .sidebar::-webkit-scrollbar-thumb { background: #333; border-radius: 4px; }
+            .menu-btn { display: flex; align-items: center; gap: 16px; padding: 12px 16px; margin-bottom: 24px; cursor: pointer; }
+            .logo { display: flex; align-items: center; gap: 4px; font-size: 22px; font-weight: 700; letter-spacing: -1px; }
+            .logo .material-symbols-rounded { color: var(--yt-brand); font-size: 28px; }
+            .nav-item { display: flex; align-items: center; gap: 16px; padding: 0 16px; height: 48px; border-radius: 8px; cursor: pointer; font-size: 15px; font-weight: 500; color: var(--yt-text); opacity: 0.8; transition: background 0.2s, opacity 0.2s; }
+            .nav-item.active, .nav-item:hover { background-color: var(--yt-surface); opacity: 1; }
+            .divider { height: 1px; background-color: #333; margin: 16px 0; }
+            .new-playlist { display: flex; align-items: center; gap: 12px; height: 36px; padding: 0 16px; border-radius: 18px; background-color: var(--yt-hover); width: fit-content; font-size: 14px; font-weight: 500; cursor: pointer; margin-bottom: 16px; margin-left: 12px; }
+            .playlist-item { display: flex; flex-direction: column; padding: 8px 16px; cursor: pointer; border-radius: 8px; }
+            .playlist-item:hover { background-color: var(--yt-hover); }
+            .pl-title { font-size: 14px; margin-bottom: 2px; }
+            .pl-subtitle { font-size: 12px; color: var(--yt-sec); display: flex; align-items: center; gap: 4px;}
+            
+            .main-container { flex: 1; display: flex; flex-direction: column; height: calc(100vh - 72px); position: relative; }
+            
+            .topbar { height: 64px; display: flex; align-items: center; justify-content: space-between; padding: 0 32px; background-color: rgba(3, 3, 3, 0.9); backdrop-filter: blur(10px); position: absolute; top: 0; left: 0; right: 0; z-index: 1000; }
+            .search-box { display: flex; align-items: center; gap: 12px; background-color: var(--yt-surface); border: 1px solid #333; border-radius: 8px; padding: 0 16px; height: 40px; width: 480px; color: var(--yt-sec); cursor: text; }
+            .search-box input { background: transparent; border: none; outline: none; color: white; width: 100%; height: 100%; font-size: 15px; }
+            .top-icons { display: flex; align-items: center; gap: 20px; }
+            .profile-pic { width: 32px; height: 32px; border-radius: 50%; background: #4a148c; display: flex; justify-content: center; align-items: center; font-weight: bold; }
+
+            .content { flex: 1; overflow-y: auto; padding: 80px 32px 40px 32px; position: relative; z-index: 1; }
+            .content::-webkit-scrollbar { width: 10px; }
+            .content::-webkit-scrollbar-thumb { background: #444; border-radius: 5px; }
+
+            .chips-container { display: flex; gap: 12px; margin-bottom: 40px; overflow-x: auto; padding-bottom: 8px;}
+            .chips-container::-webkit-scrollbar { display: none; }
+            .chip { background-color: var(--yt-surface); border: 1px solid #333; padding: 8px 16px; border-radius: 8px; font-size: 14px; font-weight: 500; color: rgba(255,255,255,0.9); cursor: pointer; white-space: nowrap; transition: 0.2s; }
+            .chip:hover { background-color: #333; }
+
+            .section-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; margin-top: 40px;}
+            .section-title { font-size: 26px; font-weight: 700; letter-spacing: -0.5px;}
+            .btn-outline { border: 1px solid #333; border-radius: 18px; padding: 6px 16px; font-size: 14px; font-weight: 500; cursor: pointer; }
+
+            .list-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(350px, 1fr)); gap: 16px; }
+            .list-item { display: flex; align-items: center; gap: 16px; padding: 8px; border-radius: 4px; cursor: pointer; }
+            .list-item:hover { background-color: var(--yt-hover); }
+            .list-item img { width: 48px; height: 48px; border-radius: 4px; object-fit: cover; }
+            .list-item-info { display: flex; flex-direction: column; overflow: hidden; flex: 1;}
+            .list-item-title { font-size: 15px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 4px; }
+            .list-item-subtitle { font-size: 14px; color: var(--yt-sec); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+            .carousel { display: flex; gap: 24px; overflow-x: auto; scroll-snap-type: x mandatory; padding-bottom: 16px; margin-right: -32px; padding-right: 32px;}
+            
+            .carousel::-webkit-scrollbar { height: 8px; display: block; }
+            .carousel::-webkit-scrollbar-thumb { background: #444; border-radius: 4px; }
+            .carousel::-webkit-scrollbar-track { background: transparent; }
+            
+            .card { min-width: 200px; width: 200px; cursor: pointer; scroll-snap-align: start; }
+            .card .img-wrapper { position: relative; width: 100%; aspect-ratio: 16/9; margin-bottom: 12px; border-radius: 8px; overflow: hidden;}
+            .card img { width: 100%; height: 100%; object-fit: cover; transition: opacity 0.2s; }
+            .card:hover img { opacity: 0.6; }
+            .play-overlay { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: white; opacity: 0; transition: opacity 0.2s; font-size: 40px !important;}
+            .card:hover .play-overlay { opacity: 1; }
+            .card-title { font-size: 15px; font-weight: 500; margin-bottom: 4px; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+            .card-subtitle { font-size: 14px; color: var(--yt-sec); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+            .player-bar { position: fixed; bottom: 0; left: 0; right: 0; height: 72px; background-color: var(--yt-surface); border-top: 1px solid #333; display: flex; align-items: center; justify-content: space-between; padding: 0 16px; z-index: 2000; }
+            .player-controls { display: flex; align-items: center; gap: 16px; width: 250px; }
+            .player-controls .material-symbols-rounded { font-size: 28px; cursor: pointer; color: var(--yt-text); opacity: 0.9;}
+            .player-controls .play-btn { font-size: 40px; }
+            .time-text { font-size: 12px; color: var(--yt-sec); }
+            .player-center { display: flex; align-items: center; gap: 16px; flex: 1; justify-content: center; }
+            .player-center img { width: 40px; height: 40px; border-radius: 4px; object-fit: cover; display: none;}
+            .player-center-info { display: flex; flex-direction: column; overflow: hidden; max-width: 400px; text-align: left; }
+            .p-title { font-size: 14px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+            .p-artist { font-size: 13px; color: var(--yt-sec); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: flex; align-items: center; gap: 8px;}
+            .player-right { display: flex; align-items: center; gap: 16px; width: 250px; justify-content: flex-end; color: var(--yt-sec);}
+            .player-right .material-symbols-outlined { cursor: pointer; font-size: 20px;}
+            .player-right .material-symbols-outlined:hover { color: white; }
+
+            #loading-msg { text-align: center; color: var(--yt-sec); margin-top: 100px; font-size: 16px; }
+            .progress-bar-container { position: absolute; top: -1px; left: 0; right: 0; height: 2px; background: #333; cursor: pointer;}
+            .progress-bar-fill { height: 100%; background: #ff0000; width: 0%; transition: width 0.3s;}
+            
+            @media (max-width: 768px) {
+                .sidebar { display: none; }
+                .search-box { width: 100%; }
+                .top-icons { display: none; }
+            }
+        </style>
+    </head>
+    <body>
+
+        <div class="sidebar">
+            <div class="menu-btn"><span class="material-symbols-outlined">menu</span><div class="logo"><span class="material-symbols-rounded">play_circle</span><span>Music</span></div></div>
+            <div class="nav-item active" onclick="loadHomeData()"><span class="material-symbols-rounded">home</span> Home</div>
+            <div class="nav-item"><span class="material-symbols-outlined">explore</span> Explore</div>
+            <div class="nav-item"><span class="material-symbols-outlined">library_music</span> Library</div>
+            <div class="divider"></div>
+            <div class="new-playlist"><span class="material-symbols-outlined" style="font-size: 18px;">add</span> New playlist</div>
+            <div class="playlist-item"><div class="pl-title">Liked Music</div><div class="pl-subtitle"><span class="material-symbols-rounded">push_pin</span> Auto playlist</div></div>
+            <div class="playlist-item"><div class="pl-title">Episodes for Later</div><div class="pl-subtitle">Auto playlist</div></div>
+        </div>
+
+        <div class="main-container">
+            <div class="topbar">
+                <div class="search-box">
+                    <span class="material-symbols-outlined">search</span>
+                    <input type="text" id="search-input" placeholder="Search songs, albums, artists, podcasts">
+                </div>
+                <div class="top-icons">
+                    <span class="material-symbols-outlined" style="cursor:pointer;">cast</span>
+                    <div class="profile-pic">R</div>
+                </div>
+            </div>
+
+            <div class="content">
+                <div class="chips-container scroll-area">
+                    <div class="chip">Podcasts</div><div class="chip">Workout</div><div class="chip">Feel good</div>
+                    <div class="chip">Romance</div><div class="chip">Party</div><div class="chip">Energize</div>
+                    <div class="chip">Relax</div><div class="chip">Commute</div><div class="chip">Sad</div>
+                </div>
+
+                <div id="loading-msg">Fetching your personal music data...</div>
+                <div id="dynamic-content"></div>
+            </div>
+        </div>
+
+        <div class="player-bar">
+            <div class="progress-bar-container"><div class="progress-bar-fill" id="progress-fill"></div></div>
+            <div class="player-controls">
+                <span class="material-symbols-rounded">skip_previous</span>
+                <span class="material-symbols-rounded play-btn" id="main-play-btn">play_arrow</span>
+                <span class="material-symbols-rounded">skip_next</span>
+                <span class="time-text">0:00 / 0:00</span>
+            </div>
+            <div class="player-center">
+                <img id="player-img" src="" alt="">
+                <div class="player-center-info">
+                    <div class="p-title" id="player-title">Not Playing</div>
+                    <div class="p-artist" id="player-artist">Send a song to Alexa</div>
+                </div>
+                <div style="display:flex; gap:12px; margin-left:20px; color:#aaa;">
+                    <span class="material-symbols-outlined" style="cursor:pointer; font-size:20px;">thumb_up</span>
+                    <span class="material-symbols-outlined" style="cursor:pointer; font-size:20px;">thumb_down</span>
+                    <span class="material-symbols-outlined" style="cursor:pointer; font-size:20px;">more_vert</span>
+                </div>
+            </div>
+            <div class="player-right">
+                <span class="material-symbols-outlined">volume_up</span>
+                <span class="material-symbols-outlined">repeat</span>
+                <span class="material-symbols-outlined">shuffle</span>
+                <span class="material-symbols-outlined" style="margin-left: 8px;">open_in_full</span>
+            </div>
+        </div>
+
+        <script>
+            document.addEventListener('wheel', function(e) {
+                const carousel = e.target.closest('.carousel, .scroll-area');
+                if (carousel) {
+                    const isScrollingUp = e.deltaY < 0;
+                    const isScrollingDown = e.deltaY > 0;
+                    const isAtLeft = carousel.scrollLeft <= 0;
+                    const isAtRight = carousel.scrollLeft >= (carousel.scrollWidth - carousel.clientWidth - 1);
+                    
+                    if ((isScrollingUp && !isAtLeft) || (isScrollingDown && !isAtRight)) {
+                        e.preventDefault();
+                        carousel.scrollLeft += e.deltaY;
+                    }
+                }
+            }, { passive: false });
+
+            // Handle Real Search
+            document.getElementById('search-input').addEventListener('keypress', async function (e) {
+                if (e.key === 'Enter') {
+                    let query = this.value.trim();
+                    if(query !== "") {
+                        document.getElementById('loading-msg').style.display = 'block';
+                        document.getElementById('loading-msg').innerText = `Searching for "${query}"...`;
+                        document.getElementById('dynamic-content').innerHTML = '';
+                        
+                        try {
+                            const response = await fetch('/api/search_remote?q=' + encodeURIComponent(query));
+                            const data = await response.json();
+                            
+                            document.getElementById('loading-msg').style.display = 'none';
+                            
+                            if (data.success && data.songs.length > 0) {
+                                let html = `<div class="section-header"><div class="section-title">Search Results</div></div><div class="list-grid">`;
+                                data.songs.forEach(song => {
+                                    const safeTitle = song.title.replace(/'/g, "\\'");
+                                    const safeArtist = song.artist.replace(/'/g, "\\'");
+                                    const safeThumb = song.thumbnail.replace(/'/g, "\\'");
+                                    html += `
+                                    <div class="list-item" onclick="playSong('${song.video_id}', '${safeTitle}', '${safeArtist}', '${safeThumb}')">
+                                        <img src="${song.thumbnail}" loading="lazy">
+                                        <div class="list-item-info">
+                                            <div class="list-item-title">${song.title}</div>
+                                            <div class="list-item-subtitle">${song.artist}</div>
+                                        </div>
+                                    </div>`;
+                                });
+                                html += `</div>`;
+                                document.getElementById('dynamic-content').innerHTML = html;
+                            } else {
+                                document.getElementById('dynamic-content').innerHTML = '<div style="color:#aaa; text-align:center; font-size: 16px; margin-top: 20px;">No songs found. Try a different search.</div>';
+                            }
+                        } catch(err) {
+                            document.getElementById('loading-msg').innerText = 'Search failed.';
+                        }
+                    }
+                }
+            });
+
+            async function loadHomeData() {
+                document.getElementById('search-input').value = "";
+                document.getElementById('loading-msg').style.display = 'block';
+                document.getElementById('loading-msg').innerText = 'Fetching your personal music data...';
+                document.getElementById('dynamic-content').innerHTML = '';
+                
+                try {
+                    const response = await fetch('/api/home_data');
+                    const data = await response.json();
+                    
+                    document.getElementById('loading-msg').style.display = 'none';
+                    let finalHtml = '';
+                    
+                    if (data.success && data.sections.length > 0) {
+                        data.sections.forEach((section, index) => {
+                            let isQuickPicks = section.section_title.toLowerCase().includes("quick picks");
+                            finalHtml += `
+                                <div class="section-header">
+                                    <div class="section-title">${section.section_title}</div>
+                                </div>`;
+                                
+                            if (isQuickPicks || index === 0) {
+                                finalHtml += `<div class="list-grid">`;
+                                section.songs.forEach(song => {
+                                    const safeTitle = song.title.replace(/'/g, "\\'");
+                                    const safeArtist = song.artist.replace(/'/g, "\\'");
+                                    const safeThumb = song.thumbnail.replace(/'/g, "\\'");
+                                    finalHtml += `
+                                    <div class="list-item" onclick="playSong('${song.video_id}', '${safeTitle}', '${safeArtist}', '${safeThumb}')">
+                                        <img src="${song.thumbnail}" loading="lazy">
+                                        <div class="list-item-info">
+                                            <div class="list-item-title">${song.title}</div>
+                                            <div class="list-item-subtitle">${song.artist}</div>
+                                        </div>
+                                    </div>`;
+                                });
+                                finalHtml += `</div>`;
+                            } else {
+                                finalHtml += `<div class="carousel">`;
+                                section.songs.forEach(song => {
+                                    const safeTitle = song.title.replace(/'/g, "\\'");
+                                    const safeArtist = song.artist.replace(/'/g, "\\'");
+                                    const safeThumb = song.thumbnail.replace(/'/g, "\\'");
+                                    finalHtml += `
+                                    <div class="card" onclick="playSong('${song.video_id}', '${safeTitle}', '${safeArtist}', '${safeThumb}')">
+                                        <div class="img-wrapper">
+                                            <img src="${song.thumbnail}" loading="lazy">
+                                            <span class="material-symbols-rounded play-overlay">play_arrow</span>
+                                        </div>
+                                        <div class="card-title">${song.title}</div>
+                                        <div class="card-subtitle">${song.artist}</div>
+                                    </div>`;
+                                });
+                                finalHtml += `</div>`;
+                            }
+                        });
+                        document.getElementById('dynamic-content').innerHTML = finalHtml;
+                    } else {
+                        document.getElementById('dynamic-content').innerHTML = '<div style="color:#aaa;">No data found.</div>';
+                    }
+                } catch (error) {
+                    document.getElementById('loading-msg').innerText = 'Failed to load data.';
+                }
+            }
+
+            async function playSong(videoId, title, artist, thumbUrl) {
+                document.getElementById('player-img').src = thumbUrl;
+                document.getElementById('player-img').style.display = 'block';
+                document.getElementById('player-title').innerText = title;
+                document.getElementById('player-artist').innerHTML = `${artist} &nbsp;•&nbsp; <span style="color:#ff0000;">Connecting to Alexa...</span>`;
+                document.getElementById('main-play-btn').innerText = 'pause';
+                document.getElementById('progress-fill').style.width = '10%'; 
+
+                try {
+                    const response = await fetch('/api/remote_play', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ video_id: videoId })
+                    });
+                    
+                    if (response.ok) {
+                        document.getElementById('player-artist').innerHTML = `${artist} &nbsp;•&nbsp; Playing on ESP32 Speaker`;
+                        document.getElementById('progress-fill').style.width = '30%'; 
+                    } else {
+                        document.getElementById('player-artist').innerHTML = `${artist} &nbsp;•&nbsp; <span style="color:red;">Error connecting</span>`;
+                    }
+                } catch (error) {
+                    document.getElementById('player-artist').innerHTML = `${artist} &nbsp;•&nbsp; <span style="color:red;">Network Error</span>`;
+                }
+            }
+
+            loadHomeData();
+        </script>
+    </body>
+    </html>
+    """
+    return HTMLResponse(content=html_content)
+
+
+# ==========================================
+# 1. NORMAL TTS 
 # ==========================================
 @app.get("/tts")
 async def generate_tts(text: str, user_msg: str="", background_tasks: BackgroundTasks=None):
@@ -118,7 +592,7 @@ async def generate_tts(text: str, user_msg: str="", background_tasks: Background
 
 
 # ==========================================
-# 2. PREPARE TTS (Generates the FULL audio in background first)
+# 2. PREPARE TTS 
 # ==========================================
 @app.post("/prepare_tts")
 async def prepare_tts(request: Request):
@@ -126,18 +600,14 @@ async def prepare_tts(request: Request):
         data = await request.json()
         text = data.get("text", "")
         user_msg = data.get("user_msg", "")
-        
         text_id = str(uuid.uuid4())[:8]
         
-        # Build the bytearray right now so the ESP32 doesn't have to wait during playback!
         communicate = edge_tts.Communicate(text, "en-IN-NeerjaNeural")
         audio_bytes = bytearray()
-        
         async for chunk in communicate.stream():
             if chunk["type"] == "audio":
                 audio_bytes.extend(chunk["data"])
                 
-        # Smart cleanup: prevents memory leaks but avoids premature 404s
         if len(tts_cache) > 5:
             tts_cache.clear()
             
@@ -153,16 +623,14 @@ async def prepare_tts(request: Request):
 
 
 # ==========================================
-# 3. STREAM TTS (Serves the pre-built bytearray instantly)
+# 3. STREAM TTS 
 # ==========================================
 @app.get("/stream_tts")
 async def stream_tts(id: str):
     if id not in tts_cache:
         raise HTTPException(status_code=404, detail="ID not found or expired")
         
-    # 🚀 We DO NOT pop() here anymore! The Audio Library can reconnect safely if it wants to.
     audio_bytes = tts_cache[id]
-    
     return Response(
         content=audio_bytes,
         media_type="audio/mpeg",
@@ -174,20 +642,17 @@ async def stream_tts(id: str):
 
 
 # ==========================================
-# 4. BOOT TTS (Untouched, Fully Separated)
+# 4. BOOT TTS 
 # ==========================================
 @app.get("/boot_tts")
 async def generate_boot_tts():
     boot_text = "Arc Reactor starting. ... ... ... Wi-Fi connected. ... ... ... Hardware initialized. ... ... ... Alexa online boss! How can I assist you today?"
-    
     try:
         communicate = edge_tts.Communicate(boot_text, "en-IN-NeerjaNeural")
         audio_bytes = bytearray()
-        
         async for chunk in communicate.stream():
             if chunk["type"] == "audio":
                 audio_bytes.extend(chunk["data"])
-        
         return Response(
             content=bytes(audio_bytes),
             media_type="audio/mpeg",
