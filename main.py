@@ -76,12 +76,14 @@ async def health_check(): return {"status": "ok"}
 # 🎵 MUSIC STREAMING API
 # ==========================================
 # ==========================================
-# 🎵 MUSIC STREAMING API (ANTI-BLOCKING FIX)
+# ==========================================
+# 🎵 MUSIC STREAMING API (CLOUD FAIL-SAFE & ANTI-BOT)
 # ==========================================
 @app.get("/play_music")
 async def play_music(song: str="random"):
     try:
         video_id = None
+        title = "Unknown"
         
         if song.startswith("id:"):
             video_id = song.split("id:")[1]
@@ -91,23 +93,45 @@ async def play_music(song: str="random"):
                 video_id = results['tracks'][0]['videoId']
             except:
                 results = ytmusic.search("latest bollywood songs", filter="songs", limit=5)
-                video_id = results[0]['videoId']
+                if results and 'videoId' in results[0]:
+                    video_id = results[0]['videoId']
         else:
-            search_results = ytmusic.search(song, filter="songs", limit=3)
-            if search_results and 'videoId' in search_results[0]:
-                video_id = search_results[0]['videoId']
-            else:
+            # ১. প্রথমে অফিশিয়াল YouTube API দিয়ে খুঁজবে (সবচেয়ে সেফ, ক্লাউডে ১০০% কাজ করবে)
+            if youtube_api:
+                try:
+                    import html
+                    # "song" শব্দটা জুড়ে দিলে ভালো রেজাল্ট আসে
+                    req = youtube_api.search().list(part="snippet", maxResults=1, q=song + " song", type="video")
+                    res = req.execute()
+                    if res.get("items"):
+                        video_id = res["items"][0]["id"]["videoId"]
+                        title = html.unescape(res["items"][0]["snippet"]["title"])
+                        logger.info(f"✅ Found via Official API: {title} ({video_id})")
+                except Exception as e:
+                    logger.error(f"⚠️ Official API search failed in play_music: {e}")
+
+            # ২. যদি অফিশিয়াল API ফেইল করে, তাহলে ytmusicapi দিয়ে চেষ্টা করবে
+            if not video_id:
+                search_results = ytmusic.search(song, filter="songs", limit=3)
+                if search_results and 'videoId' in search_results[0]:
+                    video_id = search_results[0]['videoId']
+                    title = search_results[0].get('title', 'Unknown')
+                    logger.info(f"✅ Found via ytmusicapi: {title} ({video_id})")
+
+            # ৩. যদি সেটাও ফেইল করে, তাহলে yt-dlp এর নিজস্ব সার্চ ব্যবহার করবে
+            if not video_id:
                 ydl_opts = {'format': 'bestaudio/best', 'quiet': True}
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(f"ytsearch1:{song}", download=False)
+                    info = ydl.extract_info(f"ytsearch1:{song} song", download=False)
                     if 'entries' in info and len(info['entries']) > 0:
-                        entry = info['entries'][0]
-                        return {"success": True, "audio_url": entry['url'], "title": entry.get('title', 'Unknown')}
+                        video_id = info['entries'][0]['id']
+                        title = info['entries'][0].get('title', 'Unknown')
+                        logger.info(f"✅ Found via yt-dlp search: {title} ({video_id})")
 
         if not video_id:
             raise HTTPException(status_code=404, detail="Song not found")
 
-        # 🚀 FIX: Anti-bot bypass for Cloud Servers (Render)
+        # 🚀 ANTI-BOT BYPASS FOR RENDER CLOUD
         ydl_opts = {
             'format': 'bestaudio[ext=m4a]/bestaudio/best',
             'quiet': True,
@@ -118,7 +142,7 @@ async def play_music(song: str="random"):
             },
             'extractor_args': {
                 'youtube': {
-                    'client': ['android', 'web']  # Trick YouTube into thinking this is an Android device
+                    'client': ['android', 'web']  # ট্রিক: ইউটিউব ভাববে এটা কোনো অ্যান্ড্রয়েড ফোন
                 }
             }
         }
@@ -126,12 +150,15 @@ async def play_music(song: str="random"):
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
             audio_url = info['url']
+            final_title = info.get('title', title)
         
-        return {"success": True, "audio_url": audio_url, "title": info.get('title', 'Unknown')}
+        return {"success": True, "audio_url": audio_url, "title": final_title}
     
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Music Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=f"Extract Error: {str(e)}")
 # ==========================================
 # 🌐 WEB REMOTE ENDPOINTS (NEW)
 # ==========================================
