@@ -42,7 +42,8 @@ RUN cd /opt/bgutil/server \
 # APPLICATION
 # ==========================================
 
-COPY main.py ./main.py
+# 🚀 FIX: Copying cookies and auth files along with main.py
+COPY main.py cookies.txt* browser.json* oauth.json* ./
 
 # Verify everything before starting
 RUN test -f /opt/bgutil/server/build/main.js \
