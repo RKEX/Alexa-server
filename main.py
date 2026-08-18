@@ -1,6 +1,6 @@
 import os
 from fastapi import FastAPI, BackgroundTasks, HTTPException, Request
-from fastapi.responses import Response, HTMLResponse
+from fastapi.responses import Response, HTMLResponse, StreamingResponse
 import edge_tts
 import httpx
 import urllib.parse
@@ -47,6 +47,8 @@ tts_cache = {}
 
 # 🎵 Keeps track of the song currently requested from the web remote
 current_remote_song = None
+# Short-lived server-side cache for signed YouTube audio URLs.
+music_stream_cache = {}
 
 # ==========================================
 # YOUTUBE MUSIC SETUP (Runs on boot - Used for Home Data & Playback)
@@ -92,7 +94,7 @@ _EXTRACTION_STRATEGIES = [
     {
         "name": "android client, bestaudio/best",
         "opts": {
-            "format": "bestaudio/best",
+            "format": "bestaudio[ext=m4a]/bestaudio/best",
             "extractor_args": {"youtube": {"client": ["android"]}},
         },
     },
@@ -155,8 +157,9 @@ def _extract_audio(video_id: str, fallback_title: str="Unknown"):
                 )
                 audio_url = info["url"]
                 final_title = info.get("title", fallback_title)
-                logger.info(f"✅ Extraction succeeded via: {strategy['name']}")
-                return audio_url, final_title
+                media_ext = str(info.get("ext", "mp4")).lower()
+                logger.info(f"✅ Extraction succeeded via: {strategy['name']} ({media_ext})")
+                return audio_url, final_title, media_ext
         except Exception as e:
             last_error = e
             logger.warning(f"⚠️ Extraction strategy failed [{strategy['name']}]: {e}")
@@ -164,6 +167,40 @@ def _extract_audio(video_id: str, fallback_title: str="Unknown"):
 
     # Every strategy failed — raise the last error so the caller can report it.
     raise last_error if last_error else RuntimeError("All extraction strategies failed")
+
+
+@app.get("/stream_music")
+async def stream_music(id: str, request: Request):
+    """Proxy a cached YouTube audio URL through the Render server to ESP32."""
+    item = music_stream_cache.get(id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Music stream ID not found or expired")
+
+    audio_url = item["audio_url"]
+    range_header = request.headers.get("range")
+    upstream_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+        "Accept": "*/*",
+    }
+    if range_header:
+        upstream_headers["Range"] = range_header
+
+    async def iter_audio():
+        timeout = httpx.Timeout(connect=15.0, read=None, write=15.0, pool=15.0)
+        async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
+            async with client.stream("GET", audio_url, headers=upstream_headers) as response:
+                if response.status_code not in (200, 206):
+                    logger.error(f"❌ Music proxy upstream status: {response.status_code}")
+                    return
+                async for chunk in response.aiter_bytes(16 * 1024):
+                    if chunk:
+                        yield chunk
+
+    return StreamingResponse(
+        iter_audio(),
+        media_type=item.get("content_type", "audio/mp4"),
+        headers={"Cache-Control": "no-store", "Accept-Ranges": "bytes", "Content-Disposition": "inline"},
+    )
 
 
 @app.get("/play_music")
@@ -222,9 +259,31 @@ async def play_music(song: str="random"):
         # format combinations in order instead of a single fixed combo, so
         # a "Requested format is not available" from one client falls
         # through to the next instead of failing the whole request.
-        audio_url, final_title = _extract_audio(video_id, fallback_title=title)
+        audio_url, final_title, media_ext = _extract_audio(video_id, fallback_title=title)
 
-        return {"success": True, "audio_url": audio_url, "title": final_title}
+        stream_id = uuid.uuid4().hex[:12]
+        if len(music_stream_cache) > 20:
+            music_stream_cache.clear()
+        music_stream_cache[stream_id] = {
+            "audio_url": audio_url,
+            "title": final_title,
+            "video_id": video_id,
+            "content_type": (
+                "audio/mpeg" if media_ext == "mp3" else
+                "audio/aac" if media_ext == "aac" else
+                "audio/mp4" if media_ext in ("m4a", "mp4") else
+                "audio/webm" if media_ext == "webm" else
+                "application/octet-stream"
+            ),
+        }
+
+        return {
+            "success": True,
+            "audio_url": audio_url,
+            "stream_url": f"/stream_music?id={stream_id}",
+            "stream_id": stream_id,
+            "title": final_title,
+        }
     
     except HTTPException:
         raise
@@ -240,9 +299,11 @@ async def play_music(song: str="random"):
 async def check_remote_command():
     global current_remote_song
     if current_remote_song:
-        song_to_play = current_remote_song
+        command = current_remote_song
         current_remote_song = None
-        return {"command": "play", "video_id": song_to_play}
+        if command.startswith("__CMD__:"):
+            return {"command": command.split(":", 1)[1]}
+        return {"command": "play", "video_id": command}
     return {"command": "none"}
 
 
@@ -255,6 +316,23 @@ async def remote_play(request: Request):
         current_remote_song = video_id
         return {"success": True, "message": "Command queued"}
     raise HTTPException(status_code=400, detail="Missing video_id")
+
+
+@app.post("/api/remote_control")
+async def remote_control(request: Request):
+    global current_remote_song
+    data = await request.json()
+    command = str(data.get("command", "")).lower().strip()
+    video_id = data.get("video_id")
+
+    if command == "play" and video_id:
+        current_remote_song = video_id
+        return {"success": True, "message": "Play queued"}
+    if command in ("toggle", "pause", "resume", "stop"):
+        current_remote_song = "__CMD__:" + command
+        return {"success": True, "message": f"{command} queued"}
+
+    raise HTTPException(status_code=400, detail="Invalid remote command")
 
 
 # 🔍 NEW: SEARCH API FOR REMOTE USING OFFICIAL YOUTUBE API
@@ -508,9 +586,9 @@ async def serve_remote():
         <div class="player-bar">
             <div class="progress-bar-container"><div class="progress-bar-fill" id="progress-fill"></div></div>
             <div class="player-controls">
-                <span class="material-symbols-rounded">skip_previous</span>
-                <span class="material-symbols-rounded play-btn" id="main-play-btn">play_arrow</span>
-                <span class="material-symbols-rounded">skip_next</span>
+                <span class="material-symbols-rounded" id="prev-btn" title="Previous">skip_previous</span>
+                <span class="material-symbols-rounded play-btn" id="main-play-btn" title="Play/Pause">play_arrow</span>
+                <span class="material-symbols-rounded" id="next-btn" title="Next">skip_next</span>
                 <span class="time-text">0:00 / 0:00</span>
             </div>
             <div class="player-center">
@@ -534,47 +612,32 @@ async def serve_remote():
         </div>
 
         <script>
-            // Wheel scroll conversion (handles both vertical and horizontal wheel/trackpad input)
+            // Robust horizontal scrolling: wheel, trackpad and mouse/touch drag.
             document.addEventListener('wheel', function(e) {
-                const carousel = e.target.closest('.carousel, .scroll-area, .chips-container');
-                if (carousel) {
-                    const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-                    const isScrollingLeft = delta < 0;
-                    const isScrollingRight = delta > 0;
-                    const isAtLeft = carousel.scrollLeft <= 0;
-                    const isAtRight = carousel.scrollLeft >= (carousel.scrollWidth - carousel.clientWidth - 1);
-                    
-                    if ((isScrollingLeft && !isAtLeft) || (isScrollingRight && !isAtRight)) {
-                        e.preventDefault();
-                        carousel.scrollLeft += delta;
-                    }
-                }
+                const el = e.target.closest('.carousel, .chips-container');
+                if (!el || el.scrollWidth <= el.clientWidth) return;
+                const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+                if (delta !== 0) { e.preventDefault(); el.scrollLeft += delta; }
             }, { passive: false });
 
-            // Mouse drag-to-scroll (for users without a trackpad/horizontal wheel)
-            (function enableDragScroll() {
-                let isDown = false, startX, startScrollLeft, activeEl;
-
-                document.addEventListener('mousedown', (e) => {
-                    const el = e.target.closest('.carousel, .scroll-area, .chips-container');
-                    if (!el) return;
-                    isDown = true;
-                    activeEl = el;
-                    startX = e.pageX - el.offsetLeft;
-                    startScrollLeft = el.scrollLeft;
+            function initHorizontalScrollers() {
+                document.querySelectorAll('.carousel, .chips-container').forEach(el => {
+                    el.style.cursor = 'grab';
+                    let down = false, startX = 0, startScroll = 0;
+                    el.addEventListener('pointerdown', e => {
+                        down = true; startX = e.clientX; startScroll = el.scrollLeft;
+                        el.setPointerCapture?.(e.pointerId); el.style.cursor = 'grabbing';
+                    });
+                    el.addEventListener('pointermove', e => {
+                        if (!down) return;
+                        el.scrollLeft = startScroll - (e.clientX - startX);
+                    });
+                    const stop = () => { down = false; el.style.cursor = 'grab'; };
+                    el.addEventListener('pointerup', stop);
+                    el.addEventListener('pointercancel', stop);
+                    el.addEventListener('pointerleave', stop);
                 });
-
-                document.addEventListener('mousemove', (e) => {
-                    if (!isDown || !activeEl) return;
-                    e.preventDefault();
-                    const x = e.pageX - activeEl.offsetLeft;
-                    const walk = x - startX;
-                    activeEl.scrollLeft = startScrollLeft - walk;
-                });
-
-                document.addEventListener('mouseup', () => { isDown = false; activeEl = null; });
-                document.addEventListener('mouseleave', () => { isDown = false; activeEl = null; });
-            })();
+            }
 
             // Handle Real Search
             document.getElementById('search-input').addEventListener('keypress', async function (e) {
@@ -683,33 +746,57 @@ async def serve_remote():
                 }
             }
 
+            let currentVideoId = null;
+            let isRemotePlaying = false;
+
+            function updatePlayButton() {
+                document.getElementById('main-play-btn').innerText = isRemotePlaying ? 'pause' : 'play_arrow';
+            }
+
+            async function queueRemoteCommand(command, videoId = null) {
+                const response = await fetch('/api/remote_control', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ command, video_id: videoId })
+                });
+                if (!response.ok) throw new Error('Remote command failed');
+                return response.json();
+            }
+
             async function playSong(videoId, title, artist, thumbUrl) {
+                currentVideoId = videoId;
+                isRemotePlaying = true;
+                updatePlayButton();
                 document.getElementById('player-img').src = thumbUrl;
                 document.getElementById('player-img').style.display = 'block';
                 document.getElementById('player-title').innerText = title;
                 document.getElementById('player-artist').innerHTML = `${artist} &nbsp;•&nbsp; <span style="color:#ff0000;">Connecting to Alexa...</span>`;
-                document.getElementById('main-play-btn').innerText = 'pause';
-                document.getElementById('progress-fill').style.width = '10%'; 
+                document.getElementById('progress-fill').style.width = '10%';
 
                 try {
-                    const response = await fetch('/api/remote_play', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ video_id: videoId })
-                    });
-                    
-                    if (response.ok) {
-                        document.getElementById('player-artist').innerHTML = `${artist} &nbsp;•&nbsp; Playing on ESP32 Speaker`;
-                        document.getElementById('progress-fill').style.width = '30%'; 
-                    } else {
-                        document.getElementById('player-artist').innerHTML = `${artist} &nbsp;•&nbsp; <span style="color:red;">Error connecting</span>`;
-                    }
+                    await queueRemoteCommand('play', videoId);
+                    document.getElementById('player-artist').innerHTML = `${artist} &nbsp;•&nbsp; Playing on ESP32 Speaker`;
+                    document.getElementById('progress-fill').style.width = '30%';
                 } catch (error) {
+                    isRemotePlaying = false; updatePlayButton();
                     document.getElementById('player-artist').innerHTML = `${artist} &nbsp;•&nbsp; <span style="color:red;">Network Error</span>`;
                 }
             }
 
-            loadHomeData();
+            document.getElementById('main-play-btn').addEventListener('click', async () => {
+                if (!currentVideoId) return;
+                try {
+                    await queueRemoteCommand('toggle');
+                    isRemotePlaying = !isRemotePlaying;
+                    updatePlayButton();
+                } catch (e) { console.error('Play/Pause error:', e); }
+            });
+
+            document.getElementById('prev-btn').addEventListener('click', () => console.log('Previous requires a queue.'));
+            document.getElementById('next-btn').addEventListener('click', () => console.log('Next requires a queue.'));
+
+            loadHomeData().then(() => initHorizontalScrollers());
+
         </script>
     </body>
     </html>
