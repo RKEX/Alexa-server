@@ -75,27 +75,54 @@ async def health_check(): return {"status": "ok"}
 # ==========================================
 # 🎵 MUSIC STREAMING API
 # ==========================================
+# ==========================================
+# 🎵 MUSIC STREAMING API (ANTI-BLOCKING FIX)
+# ==========================================
 @app.get("/play_music")
 async def play_music(song: str="random"):
-    if not ytmusic:
-        raise HTTPException(status_code=500, detail="Music Auth not configured (browser.json missing)")
-    
     try:
-        if song.lower() == "random":
-            results = ytmusic.get_liked_songs(limit=10)
-            video_id = results['tracks'][0]['videoId']
-        elif song.startswith("id:"):
-            video_id = song.split("id:")[1]
-        else:
-            search_results = ytmusic.search(song, limit=1)
-            if not search_results:
-                raise HTTPException(status_code=404, detail="Song not found")
-            video_id = search_results[0]['videoId']
+        video_id = None
         
+        if song.startswith("id:"):
+            video_id = song.split("id:")[1]
+        elif song.lower() == "random":
+            try:
+                results = ytmusic.get_liked_songs(limit=10)
+                video_id = results['tracks'][0]['videoId']
+            except:
+                results = ytmusic.search("latest bollywood songs", filter="songs", limit=5)
+                video_id = results[0]['videoId']
+        else:
+            search_results = ytmusic.search(song, filter="songs", limit=3)
+            if search_results and 'videoId' in search_results[0]:
+                video_id = search_results[0]['videoId']
+            else:
+                ydl_opts = {'format': 'bestaudio/best', 'quiet': True}
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(f"ytsearch1:{song}", download=False)
+                    if 'entries' in info and len(info['entries']) > 0:
+                        entry = info['entries'][0]
+                        return {"success": True, "audio_url": entry['url'], "title": entry.get('title', 'Unknown')}
+
+        if not video_id:
+            raise HTTPException(status_code=404, detail="Song not found")
+
+        # 🚀 FIX: Anti-bot bypass for Cloud Servers (Render)
         ydl_opts = {
-            'format': 'bestaudio/best',
+            'format': 'bestaudio[ext=m4a]/bestaudio/best',
             'quiet': True,
+            'no_warnings': True,
+            'noplaylist': True,
+            'http_headers': {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            },
+            'extractor_args': {
+                'youtube': {
+                    'client': ['android', 'web']  # Trick YouTube into thinking this is an Android device
+                }
+            }
         }
+        
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
             audio_url = info['url']
@@ -105,10 +132,10 @@ async def play_music(song: str="random"):
     except Exception as e:
         logger.error(f"Music Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
-
 # ==========================================
 # 🌐 WEB REMOTE ENDPOINTS (NEW)
 # ==========================================
+
 
 @app.get("/api/check_remote_command")
 async def check_remote_command():
@@ -142,9 +169,9 @@ async def search_remote(q: str):
         # Call the Official YouTube Data API v3
         request = youtube_api.search().list(
             part="snippet",
-            maxResults=20, # Number of results to return
+            maxResults=20,  # Number of results to return
             q=q,
-            type="video" # We only want playable videos, not channels or playlists
+            type="video"  # We only want playable videos, not channels or playlists
         )
         response = request.execute()
 
