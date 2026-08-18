@@ -7,6 +7,10 @@ import urllib.parse
 import logging
 import asyncio
 import uuid
+import subprocess
+import socket
+import signal
+from pathlib import Path
 from ytmusicapi import YTMusic
 import yt_dlp
 from dotenv import load_dotenv
@@ -19,6 +23,96 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = FastAPI()
+
+# ==========================================
+# YOUTUBE PO-TOKEN PROVIDER
+# ==========================================
+# YouTube now uses Proof-of-Origin (PO) tokens for some playback clients.
+# The provider is optional: if it is available locally (Render Docker setup),
+# yt-dlp will use it automatically; otherwise existing fallbacks remain.
+BGUTIL_PROVIDER_URL = os.getenv("BGUTIL_PROVIDER_URL", "http://127.0.0.1:4416")
+BGUTIL_AUTO_START = os.getenv("BGUTIL_AUTO_START", "1").lower() in ("1", "true", "yes")
+BGUTIL_SERVER_DIR = os.getenv("BGUTIL_SERVER_DIR", "/opt/bgutil/server")
+bgutil_process = None
+
+
+def _port_open(host: str, port: int, timeout: float=0.35) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _start_bgutil_provider():
+    global bgutil_process
+    if not BGUTIL_AUTO_START:
+        logger.info("ℹ️ BgUtils auto-start disabled.")
+        return
+    parsed = urllib.parse.urlparse(BGUTIL_PROVIDER_URL)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 4416
+    if _port_open(host, port):
+        logger.info(f"✅ BgUtils PO-token provider already reachable: {BGUTIL_PROVIDER_URL}")
+        return
+    server_main = Path(BGUTIL_SERVER_DIR) / "build" / "main.js"
+    node_bin = os.getenv("NODE_BIN", "node")
+    if not server_main.is_file():
+        logger.warning(f"⚠️ BgUtils provider not installed at {server_main}. Music fallbacks will be used.")
+        return
+    try:
+        bgutil_process = subprocess.Popen(
+            [node_bin, str(server_main), "--port", str(port)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        import time
+        for _ in range(30):
+            if _port_open(host, port):
+                logger.info(f"✅ BgUtils PO-token provider started on {host}:{port}")
+                return
+            time.sleep(0.2)
+        logger.warning("⚠️ BgUtils provider did not become ready within the startup window.")
+    except Exception as exc:
+        logger.warning(f"⚠️ Could not start BgUtils provider: {exc}")
+
+
+def _stop_bgutil_provider():
+    global bgutil_process
+    if bgutil_process and bgutil_process.poll() is None:
+        try:
+            os.killpg(os.getpgid(bgutil_process.pid), signal.SIGTERM)
+        except Exception:
+            try:
+                bgutil_process.terminate()
+            except Exception:
+                pass
+    bgutil_process = None
+
+
+@app.on_event("startup")
+async def _startup_music_provider():
+    await asyncio.to_thread(_start_bgutil_provider)
+
+
+@app.on_event("shutdown")
+async def _shutdown_music_provider():
+    _stop_bgutil_provider()
+
+
+@app.get("/music_status")
+async def music_status():
+    parsed = urllib.parse.urlparse(BGUTIL_PROVIDER_URL)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 4416
+    return {
+        "yt_dlp": getattr(yt_dlp.version, "__version__", "unknown"),
+        "bgutil_provider_url": BGUTIL_PROVIDER_URL,
+        "bgutil_reachable": _port_open(host, port),
+        "bgutil_server_dir": BGUTIL_SERVER_DIR,
+    }
+
 
 APPS_SCRIPT_URL = os.getenv("APPS_SCRIPT_URL", "https://script.google.com/macros/s/AKfycbwRwNIy_Rk-bi4c2KrJGGilmBi7VJYytRkHRFLd6NaRCH9TugQ5LJ-pNX5ol0m6i7Yb/exec")
 YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY")
@@ -91,13 +185,22 @@ async def health_check(): return {"status": "ok"}
 # combo no longer kills the whole request — it just falls through to the
 # next strategy.
 _EXTRACTION_STRATEGIES = [
-    # These clients are currently less affected by YouTube's PO-token
-    # enforcement.  IMPORTANT: yt-dlp expects `player_client`, not `client`.
+    {
+        "name": "mweb + bgutil PO token",
+        "use_cookies": False,
+        "opts": {
+            "format": "bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio/best",
+            "extractor_args": {
+                "youtube": {"player_client": ["mweb"]},
+                "youtubepot-bgutilhttp": {"base_url": BGUTIL_PROVIDER_URL},
+            },
+        },
+    },
     {
         "name": "android_vr (no account cookies)",
         "use_cookies": False,
         "opts": {
-            "format": "bestaudio[ext=m4a]/bestaudio/best",
+            "format": "bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio/best",
             "extractor_args": {"youtube": {"player_client": ["android_vr"]}},
         },
     },
@@ -113,7 +216,7 @@ _EXTRACTION_STRATEGIES = [
         "name": "web_safari (cookies)",
         "use_cookies": True,
         "opts": {
-            "format": "bestaudio/best",
+            "format": "bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio/best",
             "extractor_args": {"youtube": {"player_client": ["web_safari"]}},
         },
     },
@@ -121,16 +224,15 @@ _EXTRACTION_STRATEGIES = [
         "name": "web_embedded (no cookies)",
         "use_cookies": False,
         "opts": {
-            "format": "bestaudio/best",
+            "format": "bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio/best",
             "extractor_args": {"youtube": {"player_client": ["web_embedded"]}},
         },
     },
-    # Final authenticated web fallback.
     {
         "name": "web (cookies)",
         "use_cookies": True,
         "opts": {
-            "format": "bestaudio/best",
+            "format": "bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio/best",
             "extractor_args": {"youtube": {"player_client": ["web"]}},
         },
     },
@@ -161,9 +263,19 @@ def _extract_audio(video_id: str, fallback_title: str="Unknown"):
             ),
             "Accept-Language": "en-US,en;q=0.9",
         },
+        "js_runtimes": {"node": None},
+        "remote_components": ["ejs:github"],
     }
 
     last_error = None
+
+    parsed_provider = urllib.parse.urlparse(BGUTIL_PROVIDER_URL)
+    provider_host = parsed_provider.hostname or "127.0.0.1"
+    provider_port = parsed_provider.port or 4416
+    logger.info(
+        f"🎵 Music extraction starting for {video_id}; "
+        f"BgUtils={'READY' if _port_open(provider_host, provider_port) else 'UNAVAILABLE'}"
+    )
 
     for strategy in _EXTRACTION_STRATEGIES:
         ydl_opts = {**base_opts, **strategy["opts"]}

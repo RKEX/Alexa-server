@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+cookies.txt
+browser.json
+.git/
+.gitignore
+README.md
