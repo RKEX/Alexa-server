@@ -20,6 +20,8 @@ app = FastAPI()
 
 APPS_SCRIPT_URL = os.getenv("APPS_SCRIPT_URL", "https://script.google.com/macros/s/AKfycbwRwNIy_Rk-bi4c2KrJGGilmBi7VJYytRkHRFLd6NaRCH9TugQ5LJ-pNX5ol0m6i7Yb/exec")
 YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY")
+# Azure VM music extractor (yt-dlp + Deno + cookies)
+AZURE_MUSIC_SERVER_URL = os.getenv("AZURE_MUSIC_SERVER_URL", "http://172.198.74.80").rstrip("/")
 
 youtube_api = None
 if YOUTUBE_API_KEY:
@@ -55,74 +57,73 @@ async def health_check(): return {"status": "ok"}
 # 🎵 MUSIC STREAMING API (WITH ULTIMATE BOT BYPASS)
 # ==========================================
 @app.get("/play_music")
-async def play_music(song: str="random"):
+async def play_music(song: str = "random"):
+    """
+    Render acts as the public music API.
+    Actual YouTube extraction is done on the Azure VM,
+    where yt-dlp + Deno + cookies are configured.
+    """
+
     try:
-        video_id = None
-        title = "Unknown"
-        
-        if song.startswith("id:"):
-            video_id = song.split("id:")[1]
-        else:
-            if youtube_api:
-                try:
-                    import html
-                    req = youtube_api.search().list(part="snippet", maxResults=1, q=song + " song", type="video")
-                    res = req.execute()
-                    if res.get("items"):
-                        video_id = res["items"][0]["id"]["videoId"]
-                        title = html.unescape(res["items"][0]["snippet"]["title"])
-                except: pass
+        # Preserve the existing ESP32/API contract:
+        # /play_music?song=...
+        azure_url = f"{AZURE_MUSIC_SERVER_URL}/play_music"
 
-            if not video_id and ytmusic:
-                try:
-                    search_results = ytmusic.search(song, filter="songs", limit=1)
-                    if search_results and 'videoId' in search_results[0]:
-                        video_id = search_results[0]['videoId']
-                        title = search_results[0].get('title', 'Unknown')
-                except: pass
+        logger.info(f"[MUSIC] Forwarding to Azure: {song}")
 
-            if not video_id:
-                ydl_opts = {'format': 'bestaudio/best', 'quiet': True, 'noplaylist': True}
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(f"ytsearch1:{song} song", download=False)
-                    if info and 'entries' in info and len(info['entries']) > 0:
-                        video_id = info['entries'][0].get('id')
-                        title = info['entries'][0].get('title', 'Unknown')
+        async with httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=70.0
+        ) as client:
 
-        if not video_id:
-            raise HTTPException(status_code=404, detail="Song not found")
+            response = await client.get(
+                azure_url,
+                params={"song": song}
+            )
 
-        # 🚀 THE MAGIC: Ultimate Bot Bypass Configuration
-        ydl_opts = {
-            'format': 'bestaudio[ext=m4a]/bestaudio/best',
-            'quiet': True,
-            'no_warnings': True,
-            'noplaylist': True,
-            'extractor_args': {
-                'youtube': {
-                    # 'player_client' লেটেস্ট yt-dlp এর জন্য সঠিক সিনট্যাক্স
-                    'player_client': ['android_vr', 'tv', 'ios'] 
-                }
-            }
+        # Azure returned an HTTP error
+        if response.status_code != 200:
+            try:
+                detail = response.json()
+            except Exception:
+                detail = response.text
+
+            logger.error(
+                f"[MUSIC] Azure returned {response.status_code}: {detail}"
+            )
+
+            raise HTTPException(
+                status_code=response.status_code,
+                detail=detail
+            )
+
+        data = response.json()
+
+        if not data.get("success"):
+            raise HTTPException(
+                status_code=503,
+                detail=data
+            )
+
+        # Return the same shape the ESP32 can consume.
+        return {
+            "success": True,
+            "audio_url": data.get("audio_url"),
+            "title": data.get("title", "Unknown"),
+            "video_id": data.get("video_id"),
+            "mime_type": data.get("mime_type", "audio/mp4"),
+            "extension": data.get("extension", "m4a")
         }
-        
-        # 🚀 USE COOKIES IF VALID
-        if os.path.exists("cookies.txt"):
-            ydl_opts['cookiefile'] = 'cookies.txt'
-        else:
-            logger.warning("⚠️ cookies.txt NOT FOUND on server! Trying without cookies...")
-            
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
-            if not info: raise Exception("yt-dlp returned None")
-            audio_url = info.get('url')
-            final_title = info.get('title', title)
-        
-        return {"success": True, "audio_url": audio_url, "title": final_title}
-    
+
+    except HTTPException:
+        raise
+
     except Exception as e:
-        logger.error(f"Music Error: {e}")
-        raise HTTPException(status_code=500, detail=f"Extract Error: {str(e)}")
+        logger.exception(f"[MUSIC] Azure proxy error: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail=f"Azure music server unavailable: {str(e)}"
+        )
 
 
 # ==========================================
