@@ -615,20 +615,23 @@ async def play_music(song: str="random"):
 async def check_remote_command():
     """
     ESP32 polls this endpoint.
-    It returns the current device mode every time, plus exactly one queued
-    playback/control command. A play command is not removed until it is
-    handed to the ESP32; the queue advances when ESP32 reports completion.
+    Play commands intentionally contain both video_id and song/title so the
+    firmware can use the human song title for the Azure yt-dlp search while
+    retaining the YouTube video ID for queue tracking.
     """
     global current_remote_song, remote_queue, remote_queue_index
     global remote_playing_video_id, device_mode, pending_mode_announcement
 
-    # Deliver a one-shot mode-change event to the ESP32 so OLED/TTS can announce it.
     if pending_mode_announcement:
         announcement = pending_mode_announcement
         pending_mode_announcement = None
-        return {"command":"mode_changed", "mode":device_mode, "mode_changed":True, "tts_text":announcement}
+        return {
+            "command": "mode_changed",
+            "mode": device_mode,
+            "mode_changed": True,
+            "tts_text": announcement,
+        }
 
-    # Backward compatibility with the old single-song command.
     if current_remote_song:
         command = current_remote_song
         current_remote_song = None
@@ -637,26 +640,39 @@ async def check_remote_command():
             return {
                 "command": command.split(":", 1)[1],
                 "mode": device_mode,
-                "queue_remaining": max(0, len(remote_queue) - max(remote_queue_index, 0) - 1),
+                "queue_remaining": max(
+                    0, len(remote_queue) - max(remote_queue_index, 0) - 1
+                ),
             }
 
         remote_playing_video_id = command
         return {
             "command": "play",
             "video_id": command,
+            "song": command,
+            "title": command,
+            "artist": "Unknown",
+            "thumbnail": "",
             "mode": device_mode,
-            "queue_remaining": max(0, len(remote_queue) - max(remote_queue_index, 0) - 1),
+            "queue_remaining": max(
+                0, len(remote_queue) - max(remote_queue_index, 0) - 1
+            ),
         }
 
-    # Start/continue the server-side queue only when nothing is currently
-    # playing. ESP32 calls /api/remote_playback_finished after each song.
-    if remote_queue and remote_queue_index < len(remote_queue) - 1 and not remote_playing_video_id:
+    if (
+        remote_queue
+        and remote_queue_index < len(remote_queue) - 1
+        and not remote_playing_video_id
+        and device_mode == "song"
+    ):
         remote_queue_index += 1
         song = remote_queue[remote_queue_index]
-        remote_playing_video_id = song.get("video_id")
+        remote_playing_video_id = str(song.get("video_id") or "").strip()
+
         return {
             "command": "play",
             "video_id": remote_playing_video_id,
+            "song": song.get("title", "Unknown"),
             "title": song.get("title", "Unknown"),
             "artist": song.get("artist", "Unknown"),
             "thumbnail": song.get("thumbnail", ""),
@@ -671,7 +687,9 @@ async def check_remote_command():
         "mode": device_mode,
         "queue_index": remote_queue_index,
         "queue_length": len(remote_queue),
-        "queue_remaining": max(0, len(remote_queue) - remote_queue_index - 1),
+        "queue_remaining": max(
+            0, len(remote_queue) - remote_queue_index - 1
+        ),
     }
 
 
@@ -794,20 +812,30 @@ async def remote_control(request: Request):
 async def remote_playback_finished(request: Request):
     """
     ESP32 calls this when the current audio really finishes.
-    The next /api/check_remote_command call will return the next song.
+    Empty request bodies are accepted for backward compatibility. If another
+    queue item exists, the next play command is returned immediately.
     """
-    global remote_playing_video_id
+    global remote_playing_video_id, remote_queue, remote_queue_index
 
-    data = await request.json()
-    finished_video_id = str(data.get("video_id", "")).strip()
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
 
-    # Ignore stale/duplicate completion reports.
-    if remote_playing_video_id and finished_video_id and finished_video_id != remote_playing_video_id:
+    finished_video_id = str(data.get("video_id", "") or "").strip()
+
+    if (
+        remote_playing_video_id
+        and finished_video_id
+        and finished_video_id != remote_playing_video_id
+    ):
         return {
+            "command": "none",
             "success": True,
             "ignored": True,
             "reason": "stale_video_id",
             "next_available": False,
+            "mode": device_mode,
         }
 
     remote_playing_video_id = None
@@ -815,16 +843,36 @@ async def remote_playback_finished(request: Request):
     has_next = (
         bool(remote_queue)
         and remote_queue_index < len(remote_queue) - 1
+        and device_mode == "song"
     )
 
+    if has_next:
+        remote_queue_index += 1
+        song = remote_queue[remote_queue_index]
+        remote_playing_video_id = str(song.get("video_id") or "").strip()
+
+        return {
+            "command": "play",
+            "success": True,
+            "video_id": remote_playing_video_id,
+            "song": song.get("title", "Unknown"),
+            "title": song.get("title", "Unknown"),
+            "artist": song.get("artist", "Unknown"),
+            "thumbnail": song.get("thumbnail", ""),
+            "mode": device_mode,
+            "queue_index": remote_queue_index,
+            "queue_length": len(remote_queue),
+            "queue_remaining": len(remote_queue) - remote_queue_index - 1,
+            "next_available": True,
+        }
+
     return {
+        "command": "none",
         "success": True,
-        "next_available": has_next,
-        "next_index": remote_queue_index + 1 if has_next else None,
-        "queue_remaining": (
-            len(remote_queue) - remote_queue_index - 1
-            if has_next else 0
-        ),
+        "next_available": False,
+        "next_index": None,
+        "queue_remaining": 0,
+        "mode": device_mode,
     }
 
 
