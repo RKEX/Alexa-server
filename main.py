@@ -33,6 +33,21 @@ if YOUTUBE_API_KEY:
 tts_cache = {}
 current_remote_song = None
 
+# Remote playback state.
+# The ESP32 polls /api/check_remote_command and reports completion to
+# /api/remote_playback_finished.  This allows the queue to continue
+# automatically instead of relying on browser-side visual timing.
+remote_queue = []
+remote_queue_index = -1
+remote_playing_video_id = None
+
+# The physical ESP32 has no extra mode button, so the web remote controls it.
+# Supported modes: "alexa" (normal voice assistant) and "song" (remote music).
+device_mode = "alexa"
+
+DEFAULT_CITY = os.getenv("DEFAULT_CITY", "Barasat")
+DEFAULT_PIN = os.getenv("DEFAULT_PIN", "700124")
+
 try:
     ytmusic = YTMusic("browser.json")
 except:
@@ -527,40 +542,242 @@ async def play_music(song: str="random"):
 # ==========================================
 @app.get("/api/check_remote_command")
 async def check_remote_command():
-    global current_remote_song
+    """
+    ESP32 polls this endpoint.
+    It returns the current device mode every time, plus exactly one queued
+    playback/control command. A play command is not removed until it is
+    handed to the ESP32; the queue advances when ESP32 reports completion.
+    """
+    global current_remote_song, remote_queue, remote_queue_index
+    global remote_playing_video_id, device_mode
+
+    # Backward compatibility with the old single-song command.
     if current_remote_song:
         command = current_remote_song
         current_remote_song = None
+
         if command.startswith("__CMD__:"):
-            return {"command": command.split(":", 1)[1]}
-        return {"command": "play", "video_id": command}
-    return {"command": "none"}
+            return {
+                "command": command.split(":", 1)[1],
+                "mode": device_mode,
+                "queue_remaining": max(0, len(remote_queue) - max(remote_queue_index, 0) - 1),
+            }
+
+        remote_playing_video_id = command
+        return {
+            "command": "play",
+            "video_id": command,
+            "mode": device_mode,
+            "queue_remaining": max(0, len(remote_queue) - max(remote_queue_index, 0) - 1),
+        }
+
+    # Start/continue the server-side queue only when nothing is currently
+    # playing. ESP32 calls /api/remote_playback_finished after each song.
+    if remote_queue and remote_queue_index < len(remote_queue) - 1 and not remote_playing_video_id:
+        remote_queue_index += 1
+        song = remote_queue[remote_queue_index]
+        remote_playing_video_id = song.get("video_id")
+        return {
+            "command": "play",
+            "video_id": remote_playing_video_id,
+            "title": song.get("title", "Unknown"),
+            "artist": song.get("artist", "Unknown"),
+            "thumbnail": song.get("thumbnail", ""),
+            "mode": device_mode,
+            "queue_index": remote_queue_index,
+            "queue_length": len(remote_queue),
+            "queue_remaining": len(remote_queue) - remote_queue_index - 1,
+        }
+
+    return {
+        "command": "none",
+        "mode": device_mode,
+        "queue_index": remote_queue_index,
+        "queue_length": len(remote_queue),
+        "queue_remaining": max(0, len(remote_queue) - remote_queue_index - 1),
+    }
 
 
 @app.post("/api/remote_play")
 async def remote_play(request: Request):
-    global current_remote_song
+    """
+    Backward-compatible single-song play.
+    """
+    global remote_queue, remote_queue_index, remote_playing_video_id
     data = await request.json()
-    video_id = data.get("video_id")
-    if video_id:
-        current_remote_song = video_id
-        return {"success": True, "message": "Command queued"}
-    raise HTTPException(status_code=400, detail="Missing video_id")
+    video_id = str(data.get("video_id", "")).strip()
+
+    if not video_id:
+        raise HTTPException(status_code=400, detail="Missing video_id")
+
+    remote_queue = [{
+        "video_id": video_id,
+        "title": data.get("title", "Unknown"),
+        "artist": data.get("artist", "Unknown"),
+        "thumbnail": data.get("thumbnail", ""),
+    }]
+    remote_queue_index = -1
+    remote_playing_video_id = None
+
+    return {
+        "success": True,
+        "message": "Song queued",
+        "queue_length": 1,
+        "mode": device_mode,
+    }
+
+
+@app.post("/api/remote_queue")
+async def remote_queue_api(request: Request):
+    """
+    Queue a complete list of songs for ESP32 sequential playback.
+    The browser sends the whole visible/search queue when a song is selected.
+    """
+    global remote_queue, remote_queue_index, remote_playing_video_id
+
+    data = await request.json()
+    songs = data.get("songs", [])
+
+    if not isinstance(songs, list) or not songs:
+        raise HTTPException(status_code=400, detail="songs must be a non-empty list")
+
+    cleaned = []
+    seen = set()
+
+    for item in songs:
+        if not isinstance(item, dict):
+            continue
+
+        video_id = str(item.get("video_id", "")).strip()
+        if not video_id or video_id in seen:
+            continue
+
+        seen.add(video_id)
+        cleaned.append({
+            "video_id": video_id,
+            "title": str(item.get("title", "Unknown")),
+            "artist": str(item.get("artist", "Unknown")),
+            "thumbnail": str(item.get("thumbnail", "")),
+        })
+
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="No valid songs supplied")
+
+    start_index = int(data.get("start_index", 0))
+    start_index = max(0, min(start_index, len(cleaned) - 1))
+
+    remote_queue = cleaned
+    remote_queue_index = start_index - 1
+    remote_playing_video_id = None
+
+    return {
+        "success": True,
+        "message": "Queue loaded",
+        "queue_length": len(remote_queue),
+        "start_index": start_index,
+        "mode": device_mode,
+    }
 
 
 @app.post("/api/remote_control")
 async def remote_control(request: Request):
-    global current_remote_song
+    global current_remote_song, remote_playing_video_id
     data = await request.json()
     command = str(data.get("command", "")).lower().strip()
     video_id = data.get("video_id")
+
     if command == "play" and video_id:
-        current_remote_song = video_id
-        return {"success": True, "message": "Play queued"}
-    if command in ("toggle", "pause", "resume", "stop"):
+        # Single-song/backward-compatible command.
+        current_remote_song = str(video_id)
+        remote_playing_video_id = None
+        return {"success": True, "message": "Play queued", "mode": device_mode}
+
+    if command in ("toggle", "pause", "resume", "stop", "next", "previous"):
         current_remote_song = "__CMD__:" + command
-        return {"success": True, "message": f"{command} queued"}
+
+        if command == "stop":
+            remote_playing_video_id = None
+
+        return {
+            "success": True,
+            "message": f"{command} queued",
+            "mode": device_mode,
+        }
+
     raise HTTPException(status_code=400, detail="Invalid remote command")
+
+
+@app.post("/api/remote_playback_finished")
+async def remote_playback_finished(request: Request):
+    """
+    ESP32 calls this when the current audio really finishes.
+    The next /api/check_remote_command call will return the next song.
+    """
+    global remote_playing_video_id
+
+    data = await request.json()
+    finished_video_id = str(data.get("video_id", "")).strip()
+
+    # Ignore stale/duplicate completion reports.
+    if remote_playing_video_id and finished_video_id and finished_video_id != remote_playing_video_id:
+        return {
+            "success": True,
+            "ignored": True,
+            "reason": "stale_video_id",
+            "next_available": False,
+        }
+
+    remote_playing_video_id = None
+
+    has_next = (
+        bool(remote_queue)
+        and remote_queue_index < len(remote_queue) - 1
+    )
+
+    return {
+        "success": True,
+        "next_available": has_next,
+        "next_index": remote_queue_index + 1 if has_next else None,
+        "queue_remaining": (
+            len(remote_queue) - remote_queue_index - 1
+            if has_next else 0
+        ),
+    }
+
+
+@app.get("/api/device_mode")
+async def get_device_mode():
+    return {
+        "success": True,
+        "mode": device_mode,
+        "label": "Song Mode" if device_mode == "song" else "Alexa Mode",
+        "default_city": DEFAULT_CITY,
+        "default_pin": DEFAULT_PIN,
+    }
+
+
+@app.post("/api/device_mode")
+async def set_device_mode(request: Request):
+    global device_mode
+    data = await request.json()
+    mode = str(data.get("mode", "")).lower().strip()
+
+    if mode not in ("alexa", "song"):
+        raise HTTPException(status_code=400, detail="mode must be 'alexa' or 'song'")
+
+    device_mode = mode
+
+    # Switching back to Alexa mode should stop queued remote playback.
+    if mode == "alexa":
+        global current_remote_song, remote_playing_video_id
+        current_remote_song = "__CMD__:stop"
+        remote_playing_video_id = None
+
+    return {
+        "success": True,
+        "mode": device_mode,
+        "label": "Song Mode" if device_mode == "song" else "Alexa Mode",
+    }
 
 
 @app.get("/api/search_remote")
@@ -867,6 +1084,36 @@ async def serve_remote():
 
         .icon-button:hover {
             background: var(--hover);
+        }
+
+        .mode-switch {
+            min-height: 40px;
+            padding: 0 14px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            border: 1px solid #3d3d3d;
+            border-radius: 20px;
+            background: #212121;
+            color: #fff;
+            cursor: pointer;
+            font-size: 13px;
+            font-weight: 500;
+            transition: background .18s, border-color .18s, transform .1s;
+        }
+
+        .mode-switch:hover {
+            background: #303030;
+            border-color: #555;
+        }
+
+        .mode-switch:active {
+            transform: scale(.98);
+        }
+
+        .mode-switch.song {
+            border-color: #666;
         }
 
         .profile {
@@ -1532,7 +1779,18 @@ async def serve_remote():
             }
 
             .top-icons {
+                display: flex;
+                gap: 6px;
+            }
+
+            .top-icons .icon-button,
+            .top-icons .profile {
                 display: none;
+            }
+
+            .mode-switch {
+                display: inline-flex;
+                padding: 0 11px;
             }
 
             .content {
@@ -1680,6 +1938,11 @@ async def serve_remote():
             </div>
 
             <div class="top-icons">
+                <button class="mode-switch" id="mode-switch" title="Switch ESP32 mode">
+                    <span class="material-symbols-rounded" id="mode-icon">record_voice_over</span>
+                    <span id="mode-label">Alexa Mode</span>
+                </button>
+
                 <div class="icon-button" title="Cast">
                     <span class="material-symbols-outlined">cast</span>
                 </div>
@@ -1816,7 +2079,62 @@ async def serve_remote():
     let progressTimer = null;
     let progressValue = 0;
 
+    let deviceMode = "alexa";
+
     const $ = id => document.getElementById(id);
+
+    async function loadDeviceMode() {
+        try {
+            const response = await fetch("/api/device_mode");
+            if (!response.ok) return;
+
+            const data = await response.json();
+            deviceMode = data.mode || "alexa";
+            updateModeButton();
+        } catch (e) {
+            console.warn("Mode read failed", e);
+        }
+    }
+
+    function updateModeButton() {
+        const btn = $("mode-switch");
+        const label = $("mode-label");
+        const icon = $("mode-icon");
+
+        if (!btn || !label || !icon) return;
+
+        const songMode = deviceMode === "song";
+
+        btn.classList.toggle("song", songMode);
+        label.innerText = songMode ? "Song Mode" : "Alexa Mode";
+        icon.innerText = songMode ? "music_note" : "record_voice_over";
+        btn.title = songMode
+            ? "Switch ESP32 to Alexa Mode"
+            : "Switch ESP32 to Song Mode";
+    }
+
+    async function switchDeviceMode() {
+        const next = deviceMode === "song" ? "alexa" : "song";
+
+        try {
+            const response = await fetch("/api/device_mode", {
+                method: "POST",
+                headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({mode: next})
+            });
+
+            if (!response.ok) throw new Error("Mode switch failed");
+
+            const data = await response.json();
+            deviceMode = data.mode || next;
+            updateModeButton();
+            toast(deviceMode === "song"
+                ? "ESP32: Song Mode"
+                : "ESP32: Alexa Mode");
+        } catch (e) {
+            toast("Could not switch ESP32 mode");
+        }
+    }
 
     /* =========================================================
        Helpers
@@ -1921,6 +2239,25 @@ async def serve_remote():
         return response.json();
     }
 
+    async function queueRemoteSongs(queue, startIndex) {
+        const response = await fetch("/api/remote_queue", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+                songs: queue,
+                start_index: startIndex
+            })
+        });
+
+        if (!response.ok) {
+            throw new Error("Queue upload failed");
+        }
+
+        return response.json();
+    }
+
     async function playSong(
         videoId,
         title,
@@ -1958,7 +2295,11 @@ async def serve_remote():
             `<span style="color:#ff0000">Connecting to Alexa...</span>`;
 
         try {
-            await queueRemoteCommand("play", videoId);
+            if (Array.isArray(sourceQueue) && sourceQueue.length) {
+                await queueRemoteSongs(sourceQueue, queueIndex);
+            } else {
+                await queueRemoteCommand("play", videoId);
+            }
 
             $("player-artist").innerHTML =
                 `${escapeHtml(currentArtist || "Unknown")} ` +
@@ -2899,7 +3240,13 @@ async def serve_remote():
 
     renderPlaylists();
     initDragScroll();
+    loadDeviceMode();
     loadHomeData();
+
+    $("mode-switch").addEventListener(
+        "click",
+        switchDeviceMode
+    );
 </script>
 
 </body>
