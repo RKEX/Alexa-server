@@ -44,6 +44,7 @@ remote_playing_video_id = None
 # The physical ESP32 has no extra mode button, so the web remote controls it.
 # Supported modes: "alexa" (normal voice assistant) and "song" (remote music).
 device_mode = "alexa"
+pending_mode_announcement = None
 
 DEFAULT_CITY = os.getenv("DEFAULT_CITY", "Barasat")
 DEFAULT_PIN = os.getenv("DEFAULT_PIN", "700124")
@@ -214,9 +215,64 @@ async def nasa_exoplanets(habitable_only: bool=False, limit: int=10):
     )
 
 
+# ----------------------- NASA: Eclipse / Astronomy calendar -----------------------
+@app.get("/api/science/nasa/eclipses")
+async def nasa_eclipses(limit: int=8):
+    """Upcoming eclipse calendar based on NASA GSFC eclipse predictions."""
+    from datetime import datetime, timezone
+    limit = max(1, min(limit, 20))
+    # NASA GSFC catalogue values for the next eclipses from the current 2026 date.
+    events = [
+        {"date":"2027-02-06", "type":"Annular Solar Eclipse", "greatest_utc":"16:00:48", "magnitude":0.9281, "duration":"07m51s", "region":"South America, Antarctica, western and southern Africa"},
+        {"date":"2027-02-02", "type":"Penumbral Lunar Eclipse", "greatest_utc":"23:13:00", "region":"Americas, Europe, Africa, Asia, Australia, Antarctica"},
+        {"date":"2027-07-18", "type":"Penumbral Lunar Eclipse", "greatest_utc":"16:03:00", "region":"Very limited visibility; mainly Pacific-region areas"},
+        {"date":"2027-08-02", "type":"Total Solar Eclipse", "greatest_utc":"10:07:50", "magnitude":1.0790, "duration":"06m23s", "region":"North Africa, Europe, Middle East and parts of western/southern Asia"},
+        {"date":"2027-08-17", "type":"Penumbral Lunar Eclipse", "greatest_utc":"07:14:59", "region":"Broad regions of the world; visibility depends on local night"},
+        {"date":"2028-01-26", "type":"Annular Solar Eclipse", "greatest_utc":"15:08:59", "magnitude":0.9208, "duration":"10m27s", "region":"The Americas, western Europe and northwest Africa"},
+        {"date":"2028-07-22", "type":"Total Solar Eclipse", "greatest_utc":"02:56:40", "magnitude":1.0560, "duration":"05m10s", "region":"Southeast Asia, Indonesia, Australia and New Zealand"},
+        {"date":"2029-01-14", "type":"Partial Solar Eclipse", "greatest_utc":"17:13:48", "magnitude":0.8714, "region":"Northern regions of the Americas"},
+    ]
+    # Correct the 2027 lunar date from NASA's 2027 catalogue: Feb 20.
+    events[1]["date"] = "2027-02-20"
+    now = datetime.now(timezone.utc)
+    future = []
+    for e in events:
+        try:
+            dt = datetime.fromisoformat(e["date"] + "T" + e["greatest_utc"] + "+00:00")
+            if dt >= now:
+                future.append({**e, "greatest_iso_utc": dt.isoformat()})
+        except Exception:
+            future.append(e)
+    return {"success": True, "source":"NASA GSFC Eclipse Web Site", "timezone":"UTC", "eclipses":future[:limit], "note":"Greatest-eclipse times are global UTC/UT predictions, not local visibility times."}
+
+
+@app.get("/api/science/time")
+async def science_time(city: str="Barasat"):
+    """Current local clock/timezone context for the requested place."""
+    from datetime import datetime, timezone
+    loc = await geocode_place(city)
+    now_utc = datetime.now(timezone.utc)
+    # Open-Meteo geocoding provides an IANA timezone for the location.
+    try:
+        from zoneinfo import ZoneInfo
+        local = now_utc.astimezone(ZoneInfo(loc.get("timezone") or "Asia/Kolkata"))
+    except Exception:
+        local = now_utc
+    return {
+        "success": True,
+        "location": loc,
+        "timezone": loc.get("timezone") or "Asia/Kolkata",
+        "utc": now_utc.isoformat(),
+        "local": local.isoformat(),
+        "formatted": local.strftime("%A, %d %B %Y, %I:%M:%S %p"),
+        "default_location": city.lower() == DEFAULT_CITY.lower(),
+        "pin": DEFAULT_PIN if city.lower() == DEFAULT_CITY.lower() else None,
+    }
+
+
 # ----------------------- Earth: Weather -----------------------
 @app.get("/api/science/earth/weather")
-async def earth_weather(city: str="Kolkata", forecast_days: int=3):
+async def earth_weather(city: str="Barasat", forecast_days: int=3):
     loc = await geocode_place(city)
     forecast_days = max(1, min(forecast_days, 14))
     params = {
@@ -245,7 +301,7 @@ async def earth_weather(city: str="Kolkata", forecast_days: int=3):
 
 # ----------------------- Earth: Air Quality -----------------------
 @app.get("/api/science/earth/air")
-async def earth_air(city: str="Delhi", forecast_days: int=1):
+async def earth_air(city: str="Barasat", forecast_days: int=1):
     loc = await geocode_place(city)
     forecast_days = max(1, min(forecast_days, 5))
     params = {
@@ -323,7 +379,7 @@ async def earth_magnetic(lat: float, lon: float, alt_km: float=0.0):
 
 # ----------------------- Earth: heuristic habitability -----------------------
 @app.get("/api/science/earth/habitability")
-async def earth_habitability(city: str="Kolkata"):
+async def earth_habitability(city: str="Barasat"):
     loc = await geocode_place(city)
     weather = await earth_weather(city, 1)
     air = await earth_air(city, 1)
@@ -362,7 +418,7 @@ async def earth_habitability(city: str="Kolkata"):
 
 # ----------------------- India: combined live snapshot -----------------------
 @app.get("/api/science/india/snapshot")
-async def india_snapshot(city: str="Kolkata"):
+async def india_snapshot(city: str="Barasat"):
     loc = await geocode_place(city)
     weather, air, quakes, magnetic = await asyncio.gather(
         earth_weather(city, 3),
@@ -387,11 +443,26 @@ async def india_snapshot(city: str="Kolkata"):
 
 # ----------------------- Voice-friendly science router -----------------------
 @app.get("/api/science/query")
-async def science_query(q: str, city: str="Kolkata"):
+async def science_query(q: str, city: str="Barasat"):
     """Simple voice router for ESP32. Returns concise text plus raw data."""
     text = (q or "").strip().lower()
     if not text:
         raise HTTPException(status_code=400, detail="q is required")
+
+    # Eclipse / astronomy calendar
+    if any(k in text for k in ["solar eclipse", "lunar eclipse", "next eclipse", "upcoming eclipse", "eclipse date", "eclipse time", "eclipse"]):
+        data = await nasa_eclipses(8)
+        events = data.get("eclipses", [])
+        if events:
+            e = events[0]
+            answer = f"The next listed eclipse is a {e.get('type')} on {e.get('date')} at about {e.get('greatest_utc')} UTC. {e.get('region','')}"
+        else:
+            answer = "I could not find a future eclipse in the current NASA calendar."
+        return {"success": True, "category": "eclipse", "answer": answer, "data": data}
+
+    if any(k in text for k in ["current time", "local time", "what time", "clock time", "time in"]):
+        data = await science_time(city)
+        return {"success": True, "category": "time", "answer": f"The current local time in {city} is {data['formatted']}.", "data": data}
 
     # Space / solar
     if any(k in text for k in ["solar flare", "solar activity", "cme", "coronal mass", "geomagnetic storm", "space weather"]):
@@ -549,7 +620,13 @@ async def check_remote_command():
     handed to the ESP32; the queue advances when ESP32 reports completion.
     """
     global current_remote_song, remote_queue, remote_queue_index
-    global remote_playing_video_id, device_mode
+    global remote_playing_video_id, device_mode, pending_mode_announcement
+
+    # Deliver a one-shot mode-change event to the ESP32 so OLED/TTS can announce it.
+    if pending_mode_announcement:
+        announcement = pending_mode_announcement
+        pending_mode_announcement = None
+        return {"command":"mode_changed", "mode":device_mode, "mode_changed":True, "tts_text":announcement}
 
     # Backward compatibility with the old single-song command.
     if current_remote_song:
@@ -609,6 +686,8 @@ async def remote_play(request: Request):
 
     if not video_id:
         raise HTTPException(status_code=400, detail="Missing video_id")
+    if device_mode != "song":
+        raise HTTPException(status_code=409, detail="Remote music requires Song Mode")
 
     remote_queue = [{
         "video_id": video_id,
@@ -638,6 +717,8 @@ async def remote_queue_api(request: Request):
     data = await request.json()
     songs = data.get("songs", [])
 
+    if device_mode != "song":
+        raise HTTPException(status_code=409, detail="Remote music requires Song Mode")
     if not isinstance(songs, list) or not songs:
         raise HTTPException(status_code=400, detail="songs must be a non-empty list")
 
@@ -687,6 +768,8 @@ async def remote_control(request: Request):
     video_id = data.get("video_id")
 
     if command == "play" and video_id:
+        if device_mode != "song":
+            raise HTTPException(status_code=409, detail="Remote music requires Song Mode")
         # Single-song/backward-compatible command.
         current_remote_song = str(video_id)
         remote_playing_video_id = None
@@ -753,19 +836,28 @@ async def get_device_mode():
         "label": "Song Mode" if device_mode == "song" else "Alexa Mode",
         "default_city": DEFAULT_CITY,
         "default_pin": DEFAULT_PIN,
+        "music_remote_only": True,
+        "remote_queue": True,
     }
 
 
 @app.post("/api/device_mode")
 async def set_device_mode(request: Request):
-    global device_mode
+    global device_mode, pending_mode_announcement
     data = await request.json()
     mode = str(data.get("mode", "")).lower().strip()
 
     if mode not in ("alexa", "song"):
         raise HTTPException(status_code=400, detail="mode must be 'alexa' or 'song'")
 
+    previous_mode = device_mode
     device_mode = mode
+    if previous_mode != mode:
+        pending_mode_announcement = (
+            "Song mode enabled. Music is controlled from the remote."
+            if mode == "song"
+            else "Alexa mode enabled. Voice assistant mode is active."
+        )
 
     # Switching back to Alexa mode should stop queued remote playback.
     if mode == "alexa":
@@ -777,6 +869,8 @@ async def set_device_mode(request: Request):
         "success": True,
         "mode": device_mode,
         "label": "Song Mode" if device_mode == "song" else "Alexa Mode",
+        "mode_changed": previous_mode != mode,
+        "tts_text": pending_mode_announcement,
     }
 
 
