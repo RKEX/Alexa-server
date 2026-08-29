@@ -4,7 +4,7 @@ edge-tts
 httpx
 websockets
 ytmusicapi
-yt-dlp[default]>=2026.7.4
-bgutil-ytdlp-pot-provider==1.3.1
+yt-dlp
 google-api-python-client
 python-dotenv
+pygeomag

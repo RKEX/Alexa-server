@@ -53,11 +53,407 @@ async def save_to_drive(user_msg: str, ai_msg: str):
 async def health_check(): return {"status": "ok"}
 
 
+# ============================================================
+# 🌌 SUPER ALEXA — SPACE / EARTH / INDIA SCIENCE ENGINE
+# ============================================================
+# These endpoints are voice/backend APIs only.  The /remote UI is untouched.
+# NASA uses DEMO_KEY by default; set NASA_API_KEY in Render for higher limits.
+NASA_API_KEY = os.getenv("NASA_API_KEY", "DEMO_KEY")
+NASA_BASE_URL = "https://api.nasa.gov"
+OPEN_METEO_GEOCODING = "https://geocoding-api.open-meteo.com/v1/search"
+OPEN_METEO_FORECAST = "https://api.open-meteo.com/v1/forecast"
+OPEN_METEO_AIR = "https://air-quality-api.open-meteo.com/v1/air-quality"
+USGS_EQ = "https://earthquake.usgs.gov/fdsnws/event/1/query"
+JPL_SBDB = "https://ssd-api.jpl.nasa.gov/sbdb.api"
+EXOPLANET_TAP = "https://exoplanetarchive.ipac.caltech.edu/TAP/sync"
+
+try:
+    from pygeomag import GeoMag
+    geomag_model = GeoMag()
+    logger.info("[SCIENCE] WMM2025 magnetic model loaded.")
+except Exception as exc:
+    geomag_model = None
+    logger.warning(f"[SCIENCE] pygeomag/WMM unavailable: {exc}")
+
+
+async def science_get_json(url: str, params=None, timeout: float=20.0):
+    async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
+        response = await client.get(url, params=params or {})
+        response.raise_for_status()
+        return response.json()
+
+
+async def geocode_place(place: str):
+    place = (place or "").strip()
+    if not place:
+        raise HTTPException(status_code=400, detail="Place/city is required")
+    data = await science_get_json(
+        OPEN_METEO_GEOCODING,
+        {"name": place, "count": 1, "language": "en", "format": "json"}
+    )
+    results = data.get("results") or []
+    if not results:
+        raise HTTPException(status_code=404, detail=f"Location not found: {place}")
+    r = results[0]
+    return {
+        "name": r.get("name"),
+        "country": r.get("country"),
+        "country_code": r.get("country_code"),
+        "admin1": r.get("admin1"),
+        "latitude": r.get("latitude"),
+        "longitude": r.get("longitude"),
+        "timezone": r.get("timezone"),
+        "elevation_m": r.get("elevation"),
+    }
+
+
+@app.get("/api/science/status")
+async def science_status():
+    return {
+        "space": True,
+        "nasa_api": True,
+        "nasa_key_mode": "custom" if NASA_API_KEY != "DEMO_KEY" else "DEMO_KEY",
+        "earth_weather": True,
+        "earth_air_quality": True,
+        "earthquakes": True,
+        "magnetic_field": geomag_model is not None,
+        "wmm_model": "WMM2025" if geomag_model is not None else None,
+        "india_data": True,
+        "remote_ui_changed": False,
+        "tts_changed": False,
+        "drive_changed": False,
+    }
+
+
+# ------------------------- NASA: APOD -------------------------
+@app.get("/api/science/nasa/apod")
+async def nasa_apod(date: str | None=None):
+    params = {"api_key": NASA_API_KEY}
+    if date:
+        params["date"] = date
+    return await science_get_json(f"{NASA_BASE_URL}/planetary/apod", params)
+
+
+# -------------------- NASA: Solar / Space Weather --------------------
+@app.get("/api/science/nasa/solar")
+async def nasa_solar(days: int=7):
+    days = max(1, min(days, 30))
+    from datetime import datetime, timedelta, timezone
+    end = datetime.now(timezone.utc).date()
+    start = end - timedelta(days=days - 1)
+    params = {"startDate": start.isoformat(), "endDate": end.isoformat(), "api_key": NASA_API_KEY}
+    results = {}
+    for name, path in {
+        "solar_flares": "FLR",
+        "coronal_mass_ejections": "CME",
+        "geomagnetic_storms": "GST",
+        "solar_energetic_particles": "SEP",
+        "high_speed_streams": "HSS",
+    }.items():
+        try:
+            results[name] = await science_get_json(f"{NASA_BASE_URL}/DONKI/{path}", params)
+        except Exception as exc:
+            results[name] = {"error": str(exc)}
+    return {"start": start.isoformat(), "end": end.isoformat(), **results}
+
+
+# ----------------------- NASA: Near Earth Objects -----------------------
+@app.get("/api/science/nasa/neo")
+async def nasa_neo(days: int=3):
+    days = max(1, min(days, 7))
+    from datetime import datetime, timedelta, timezone
+    start = datetime.now(timezone.utc).date()
+    end = start + timedelta(days=days - 1)
+    return await science_get_json(
+        f"{NASA_BASE_URL}/neo/rest/v1/feed",
+        {"start_date": start.isoformat(), "end_date": end.isoformat(), "api_key": NASA_API_KEY}
+    )
+
+
+# ----------------------- NASA/JPL: Solar-system body -----------------------
+@app.get("/api/science/nasa/body")
+async def nasa_body(name: str):
+    if not name.strip():
+        raise HTTPException(status_code=400, detail="name is required")
+    return await science_get_json(
+        JPL_SBDB,
+        {"sstr": name.strip(), "phys-par": "1", "full-prec": "1"}
+    )
+
+
+# ----------------------- NASA Exoplanet Archive -----------------------
+@app.get("/api/science/nasa/exoplanets")
+async def nasa_exoplanets(habitable_only: bool=False, limit: int=10):
+    limit = max(1, min(limit, 50))
+    # pscomppars is a NASA Exoplanet Archive consolidated table.
+    columns = "pl_name,hostname,pl_rade,pl_bmasse,pl_orbper,pl_eqt,st_teff,sy_dist,discoverymethod"
+    where = "pl_name is not null"
+    if habitable_only:
+        # This is a candidate filter, NOT proof of life or habitability.
+        where += " and pl_eqt between 200 and 350 and pl_rade between 0.5 and 2.0"
+    query = f"select top {limit} {columns} from pscomppars where {where} order by pl_eqt"
+    return await science_get_json(
+        EXOPLANET_TAP,
+        {"query": query, "format": "json"},
+        timeout=30.0,
+    )
+
+
+# ----------------------- Earth: Weather -----------------------
+@app.get("/api/science/earth/weather")
+async def earth_weather(city: str="Kolkata", forecast_days: int=3):
+    loc = await geocode_place(city)
+    forecast_days = max(1, min(forecast_days, 14))
+    params = {
+        "latitude": loc["latitude"],
+        "longitude": loc["longitude"],
+        "current": ",".join([
+            "temperature_2m", "relative_humidity_2m", "apparent_temperature",
+            "precipitation", "rain", "weather_code", "cloud_cover",
+            "pressure_msl", "surface_pressure", "wind_speed_10m", "wind_direction_10m"
+        ]),
+        "hourly": ",".join([
+            "temperature_2m", "relative_humidity_2m", "precipitation_probability",
+            "precipitation", "cloud_cover", "wind_speed_10m", "uv_index"
+        ]),
+        "daily": ",".join([
+            "weather_code", "temperature_2m_max", "temperature_2m_min",
+            "precipitation_sum", "rain_sum", "wind_speed_10m_max",
+            "sunrise", "sunset", "uv_index_max"
+        ]),
+        "forecast_days": forecast_days,
+        "timezone": "auto",
+    }
+    data = await science_get_json(OPEN_METEO_FORECAST, params)
+    return {"location": loc, "weather": data}
+
+
+# ----------------------- Earth: Air Quality -----------------------
+@app.get("/api/science/earth/air")
+async def earth_air(city: str="Delhi", forecast_days: int=1):
+    loc = await geocode_place(city)
+    forecast_days = max(1, min(forecast_days, 5))
+    params = {
+        "latitude": loc["latitude"],
+        "longitude": loc["longitude"],
+        "current": ",".join([
+            "european_aqi", "us_aqi", "pm10", "pm2_5", "carbon_monoxide",
+            "nitrogen_dioxide", "sulphur_dioxide", "ozone", "dust", "uv_index"
+        ]),
+        "hourly": ",".join([
+            "european_aqi", "us_aqi", "pm10", "pm2_5", "ozone", "nitrogen_dioxide"
+        ]),
+        "forecast_days": forecast_days,
+        "timezone": "auto",
+    }
+    data = await science_get_json(OPEN_METEO_AIR, params)
+    return {"location": loc, "air_quality": data}
+
+
+# ----------------------- Earth: Earthquakes -----------------------
+@app.get("/api/science/earth/earthquakes")
+async def earth_earthquakes(
+    min_magnitude: float=2.5,
+    days: int=7,
+    india_only: bool=False,
+):
+    from datetime import datetime, timedelta, timezone
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(days=max(1, min(days, 30)))
+    params = {
+        "format": "geojson",
+        "starttime": start.date().isoformat(),
+        "endtime": end.date().isoformat(),
+        "minmagnitude": max(0, min(min_magnitude, 9.9)),
+        "orderby": "time",
+        "limit": 100,
+    }
+    if india_only:
+        # Approximate India bounding box; use for a national overview only.
+        params.update({"minlatitude": 6, "maxlatitude": 37, "minlongitude": 68, "maxlongitude": 98})
+    return await science_get_json(USGS_EQ, params, timeout=30.0)
+
+
+# ----------------------- Earth: Magnetic Field / WMM2025 -----------------------
+@app.get("/api/science/earth/magnetic")
+async def earth_magnetic(lat: float, lon: float, alt_km: float=0.0):
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        raise HTTPException(status_code=400, detail="Latitude/longitude out of range")
+    if geomag_model is None:
+        raise HTTPException(status_code=503, detail="WMM2025 model is not installed")
+    try:
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
+        decimal_year = now.year + ((now.timetuple().tm_yday - 1) / 365.25)
+        r = geomag_model.calculate(glat=lat, glon=lon, alt=alt_km, time=decimal_year)
+        return {
+            "model": "WMM2025",
+            "validity": "2025-2030",
+            "latitude": lat,
+            "longitude": lon,
+            "altitude_km": alt_km,
+            "decimal_year": decimal_year,
+            "total_intensity_nT": getattr(r, "f", None),
+            "horizontal_intensity_nT": getattr(r, "h", None),
+            "north_component_nT": getattr(r, "x", None),
+            "east_component_nT": getattr(r, "y", None),
+            "vertical_component_nT": getattr(r, "z", None),
+            "declination_deg": getattr(r, "d", None),
+            "inclination_deg": getattr(r, "i", None),
+            "warning": "WMM models the main geomagnetic field; solar storms can cause real-time deviations.",
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Magnetic calculation failed: {exc}")
+
+
+# ----------------------- Earth: heuristic habitability -----------------------
+@app.get("/api/science/earth/habitability")
+async def earth_habitability(city: str="Kolkata"):
+    loc = await geocode_place(city)
+    weather = await earth_weather(city, 1)
+    air = await earth_air(city, 1)
+    current = weather.get("weather", {}).get("current", {})
+    aq = air.get("air_quality", {}).get("current", {})
+    temp = current.get("temperature_2m")
+    us_aqi = aq.get("us_aqi")
+
+    score = 50.0
+    reasons = []
+    if isinstance(temp, (int, float)):
+        if 10 <= temp <= 30:
+            score += 25; reasons.append("current temperature is within a broad human-comfort range")
+        elif 0 <= temp <= 40:
+            score += 10; reasons.append("current temperature is within a broader survivable range")
+        else:
+            score -= 10; reasons.append("current temperature is outside the broad comfort range")
+    if isinstance(us_aqi, (int, float)):
+        if us_aqi <= 50:
+            score += 20; reasons.append("air quality is currently good")
+        elif us_aqi <= 100:
+            score += 10; reasons.append("air quality is currently moderate")
+        elif us_aqi > 150:
+            score -= 15; reasons.append("air pollution is currently high")
+    score = max(0, min(100, round(score, 1)))
+    return {
+        "location": loc,
+        "score": score,
+        "interpretation": "heuristic present-condition score, not a scientific probability of life",
+        "reasons": reasons,
+        "temperature_c": temp,
+        "us_aqi": us_aqi,
+        "note": "Actual habitability and presence of life require many more variables, including water, chemistry, ecology, and long-term climate.",
+    }
+
+
+# ----------------------- India: combined live snapshot -----------------------
+@app.get("/api/science/india/snapshot")
+async def india_snapshot(city: str="Kolkata"):
+    loc = await geocode_place(city)
+    weather, air, quakes, magnetic = await asyncio.gather(
+        earth_weather(city, 3),
+        earth_air(city, 1),
+        earth_earthquakes(3.0, 7, True),
+        earth_magnetic(loc["latitude"], loc["longitude"], 0.0),
+        return_exceptions=True,
+    )
+    return {
+        "country": "India",
+        "city": loc,
+        "weather": weather if not isinstance(weather, Exception) else {"error": str(weather)},
+        "air_quality": air if not isinstance(air, Exception) else {"error": str(air)},
+        "recent_earthquakes": quakes if not isinstance(quakes, Exception) else {"error": str(quakes)},
+        "magnetic_field": magnetic if not isinstance(magnetic, Exception) else {"error": str(magnetic)},
+        "isro_sources": {
+            "mosdac": "https://www.mosdac.gov.in/",
+            "isro_science_data": "https://www.isro.gov.in/Sciencedata.html",
+        },
+    }
+
+
+# ----------------------- Voice-friendly science router -----------------------
+@app.get("/api/science/query")
+async def science_query(q: str, city: str="Kolkata"):
+    """Simple voice router for ESP32. Returns concise text plus raw data."""
+    text = (q or "").strip().lower()
+    if not text:
+        raise HTTPException(status_code=400, detail="q is required")
+
+    # Space / solar
+    if any(k in text for k in ["solar flare", "solar activity", "cme", "coronal mass", "geomagnetic storm", "space weather"]):
+        data = await nasa_solar(7)
+        flares = data.get("solar_flares", []) if isinstance(data, dict) else []
+        cmes = data.get("coronal_mass_ejections", []) if isinstance(data, dict) else []
+        storms = data.get("geomagnetic_storms", []) if isinstance(data, dict) else []
+        answer = f"In the last seven days, NASA DONKI reports {len(flares)} solar flares, {len(cmes)} coronal mass ejections, and {len(storms)} geomagnetic storm records."
+        return {"success": True, "category": "space_weather", "answer": answer, "data": data}
+
+    if any(k in text for k in ["asteroid", "near earth object", "neo"]):
+        data = await nasa_neo(3)
+        count = sum(len(v) for v in data.get("near_earth_objects", {}).values()) if isinstance(data, dict) else 0
+        answer = f"NASA's near Earth object feed contains {count} asteroid close-approach records for the next three days."
+        return {"success": True, "category": "asteroids", "answer": answer, "data": data}
+
+    if any(k in text for k in ["exoplanet", "habitable planet", "habitable exoplanet"]):
+        data = await nasa_exoplanets(True, 10)
+        answer = f"NASA's Exoplanet Archive returned {len(data) if isinstance(data, list) else 0} candidate records matching the broad temperature, radius, and size filter. This is a screening filter, not proof of habitability or life."
+        return {"success": True, "category": "exoplanets", "answer": answer, "data": data}
+
+    # Magnetic field
+    if any(k in text for k in ["magnetic field", "geomagnetic", "magnetic strength", "magnetic declination", "magnetic inclination"]):
+        loc = await geocode_place(city)
+        data = await earth_magnetic(loc["latitude"], loc["longitude"], 0.0)
+        answer = (
+            f"At {loc['name']}, the WMM2025 model estimates total magnetic intensity at "
+            f"{data['total_intensity_nT']:.0f} nanotesla, declination {data['declination_deg']:.2f} degrees, "
+            f"and inclination {data['inclination_deg']:.2f} degrees."
+        )
+        return {"success": True, "category": "magnetic_field", "answer": answer, "data": data}
+
+    # Air / AQI
+    if any(k in text for k in ["aqi", "air quality", "pollution", "pm2.5", "pm 2.5"]):
+        data = await earth_air(city, 1)
+        cur = data.get("air_quality", {}).get("current", {})
+        answer = f"The current US AQI for {city} is {cur.get('us_aqi', 'unavailable')}, with PM2.5 at {cur.get('pm2_5', 'unavailable')} micrograms per cubic metre."
+        return {"success": True, "category": "air_quality", "answer": answer, "data": data}
+
+    # Weather / India city conditions
+    if any(k in text for k in ["weather", "temperature", "forecast", "rain", "humidity", "wind"]):
+        data = await earth_weather(city, 3)
+        cur = data.get("weather", {}).get("current", {})
+        answer = f"In {city}, the current temperature is {cur.get('temperature_2m', 'unavailable')} degrees Celsius, humidity is {cur.get('relative_humidity_2m', 'unavailable')} percent, and wind speed is {cur.get('wind_speed_10m', 'unavailable')} kilometres per hour."
+        return {"success": True, "category": "weather", "answer": answer, "data": data}
+
+    # Earthquake / disaster
+    if any(k in text for k in ["earthquake", "earthquakes", "quake", "seismic"]):
+        data = await earth_earthquakes(3.0, 7, True)
+        features = data.get("features", []) if isinstance(data, dict) else []
+        answer = f"USGS lists {len(features)} earthquakes of magnitude 3 or greater inside the approximate India bounding box during the last seven days."
+        return {"success": True, "category": "earthquakes", "answer": answer, "data": data}
+
+    # Life / habitability
+    if any(k in text for k in ["life chance", "life probability", "habitable place", "habitability", "where can life"]):
+        data = await earth_habitability(city)
+        answer = f"For {city}, the present-condition habitability heuristic is {data['score']} out of 100. This is not a probability that life exists; it is only a rough environmental screening score."
+        return {"success": True, "category": "habitability", "answer": answer, "data": data}
+
+    # India combined fallback
+    if "india" in text or "indian" in text:
+        data = await india_snapshot(city)
+        answer = f"I can provide India's live science snapshot for {city}, including weather, air quality, recent earthquakes, and the local WMM2025 magnetic field estimate."
+        return {"success": True, "category": "india", "answer": answer, "data": data}
+
+    return {
+        "success": False,
+        "category": "unknown",
+        "answer": "I can answer space, solar weather, asteroids, exoplanets, Earth weather, air quality, earthquakes, magnetic field, habitability screening, and India science questions.",
+    }
+
+
 # ==========================================
 # 🎵 MUSIC STREAMING API (WITH ULTIMATE BOT BYPASS)
 # ==========================================
 @app.get("/play_music")
-async def play_music(song: str = "random"):
+async def play_music(song: str="random"):
     """
     Render acts as the public music API.
     Actual YouTube extraction is done on the Azure VM,
@@ -216,363 +612,2298 @@ async def get_home_data():
 @app.get("/remote", response_class=HTMLResponse)
 async def serve_remote():
     html_content = """
-    <!DOCTYPE html>
-    <html lang="en">
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>YouTube Music</title>
-        <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap" rel="stylesheet">
-        <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@24,400,0,0" />
-        <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,400,1,0" />
-        <style>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#030303">
+    <title>Music</title>
+
+    <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@24,400,0,0">
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,400,1,0">
+
+    <style>
+        :root {
+            --bg: #030303;
+            --surface: #212121;
+            --surface-2: #272727;
+            --hover: rgba(255,255,255,.10);
+            --hover-2: rgba(255,255,255,.14);
+            --text: #fff;
+            --muted: #aaa;
+            --line: #333;
+            --red: #ff0000;
+            --player: #212121;
+            --sidebar: 240px;
+            --player-height: 76px;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        html, body {
+            width: 100%;
+            height: 100%;
+            background: var(--bg);
+            color: var(--text);
+            font-family: Roboto, Arial, sans-serif;
+        }
+
+        body {
+            overflow: hidden;
+        }
+
+        button, input {
+            font: inherit;
+        }
+
+        button {
+            border: 0;
+        }
+
+        .app {
+            width: 100%;
+            height: 100vh;
+            display: flex;
+        }
+
+        /* ---------- SIDEBAR ---------- */
+
+        .sidebar {
+            width: var(--sidebar);
+            min-width: var(--sidebar);
+            height: calc(100vh - var(--player-height));
+            background: var(--bg);
+            padding: 12px;
+            overflow-y: auto;
+            scrollbar-width: thin;
+            scrollbar-color: #444 transparent;
+            z-index: 20;
+        }
+
+        .menu-btn {
+            height: 56px;
+            display: flex;
+            align-items: center;
+            gap: 16px;
+            padding: 0 16px;
+            margin-bottom: 10px;
+            cursor: pointer;
+            border-radius: 8px;
+        }
+
+        .menu-btn:hover {
+            background: var(--hover);
+        }
+
+        .logo {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            font-size: 22px;
+            font-weight: 700;
+            letter-spacing: -1px;
+        }
+
+        .logo .material-symbols-rounded {
+            color: var(--red);
+            font-size: 30px;
+        }
+
+        .nav-item {
+            height: 48px;
+            display: flex;
+            align-items: center;
+            gap: 18px;
+            padding: 0 16px;
+            border-radius: 8px;
+            cursor: pointer;
+            color: #fff;
+            opacity: .82;
+            font-size: 15px;
+            font-weight: 500;
+            transition: background .18s, opacity .18s;
+        }
+
+        .nav-item:hover,
+        .nav-item.active {
+            background: var(--surface);
+            opacity: 1;
+        }
+
+        .divider {
+            height: 1px;
+            background: var(--line);
+            margin: 16px 0;
+        }
+
+        .new-playlist {
+            width: fit-content;
+            height: 38px;
+            padding: 0 16px;
+            margin: 0 0 14px 12px;
+            display: flex;
+            align-items: center;
+            gap: 9px;
+            border-radius: 20px;
+            background: var(--hover);
+            color: #fff;
+            cursor: pointer;
+            font-size: 14px;
+            font-weight: 500;
+            transition: background .18s, transform .1s;
+        }
+
+        .new-playlist:hover {
+            background: var(--hover-2);
+        }
+
+        .new-playlist:active {
+            transform: scale(.98);
+        }
+
+        .playlist-item {
+            padding: 9px 16px;
+            border-radius: 8px;
+            cursor: pointer;
+        }
+
+        .playlist-item:hover {
+            background: var(--hover);
+        }
+
+        .pl-title {
+            font-size: 14px;
+            margin-bottom: 3px;
+        }
+
+        .pl-subtitle {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            color: var(--muted);
+            font-size: 12px;
+        }
+
+        /* ---------- MAIN ---------- */
+
+        .main {
+            flex: 1;
+            min-width: 0;
+            height: calc(100vh - var(--player-height));
+            position: relative;
+        }
+
+        .topbar {
+            position: absolute;
+            top: 0;
+            left: 0;
+            right: 0;
+            height: 72px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 24px;
+            padding: 0 32px;
+            background: rgba(3,3,3,.90);
+            backdrop-filter: blur(14px);
+            -webkit-backdrop-filter: blur(14px);
+            z-index: 15;
+        }
+
+        .search-box {
+            width: min(520px, 60vw);
+            height: 42px;
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 0 16px;
+            background: var(--surface);
+            border: 1px solid #333;
+            border-radius: 7px;
+            color: var(--muted);
+            transition: border-color .18s, background .18s;
+        }
+
+        .search-box:focus-within {
+            border-color: #555;
+            background: #262626;
+        }
+
+        .search-box input {
+            width: 100%;
+            height: 100%;
+            border: 0;
+            outline: 0;
+            background: transparent;
+            color: #fff;
+            font-size: 15px;
+        }
+
+        .search-box input::placeholder {
+            color: #aaa;
+        }
+
+        .top-icons {
+            display: flex;
+            align-items: center;
+            gap: 18px;
+        }
+
+        .icon-button {
+            width: 40px;
+            height: 40px;
+            display: grid;
+            place-items: center;
+            border-radius: 50%;
+            cursor: pointer;
+            color: #fff;
+        }
+
+        .icon-button:hover {
+            background: var(--hover);
+        }
+
+        .profile {
+            width: 34px;
+            height: 34px;
+            display: grid;
+            place-items: center;
+            border-radius: 50%;
+            background: #5e35b1;
+            font-weight: 700;
+        }
+
+        .content {
+            width: 100%;
+            height: 100%;
+            overflow-y: auto;
+            padding: 88px 32px 48px;
+            scrollbar-width: thin;
+            scrollbar-color: #444 transparent;
+        }
+
+        .content::-webkit-scrollbar {
+            width: 10px;
+        }
+
+        .content::-webkit-scrollbar-thumb {
+            background: #444;
+            border-radius: 6px;
+        }
+
+        /* ---------- CHIPS ---------- */
+
+        .chips-wrap {
+            position: relative;
+            margin-bottom: 38px;
+        }
+
+        .chips {
+            display: flex;
+            gap: 12px;
+            overflow-x: auto;
+            padding: 2px 0 8px;
+            scroll-behavior: smooth;
+            scrollbar-width: none;
+            cursor: grab;
+            user-select: none;
+            touch-action: pan-x;
+        }
+
+        .chips::-webkit-scrollbar {
+            display: none;
+        }
+
+        .chip {
+            flex: 0 0 auto;
+            height: 40px;
+            padding: 0 17px;
+            border: 1px solid #333;
+            border-radius: 8px;
+            display: flex;
+            align-items: center;
+            background: var(--surface);
+            color: #fff;
+            cursor: pointer;
+            white-space: nowrap;
+            font-size: 14px;
+            font-weight: 500;
+            transition: background .18s, transform .1s;
+        }
+
+        .chip:hover {
+            background: #333;
+        }
+
+        .chip:active {
+            transform: scale(.98);
+        }
+
+        /* ---------- SECTIONS ---------- */
+
+        .section {
+            margin-bottom: 42px;
+        }
+
+        .section-header {
+            height: 38px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 16px;
+        }
+
+        .section-title {
+            font-size: 26px;
+            line-height: 1;
+            font-weight: 700;
+            letter-spacing: -.5px;
+        }
+
+        .section-actions {
+            display: flex;
+            gap: 6px;
+        }
+
+        .round-btn {
+            width: 36px;
+            height: 36px;
+            display: grid;
+            place-items: center;
+            border-radius: 50%;
+            background: transparent;
+            color: #fff;
+            cursor: pointer;
+        }
+
+        .round-btn:hover {
+            background: var(--hover);
+        }
+
+        /* Quick picks: dense YouTube Music-like grid */
+
+        .quick-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(300px, 1fr));
+            column-gap: 28px;
+            row-gap: 2px;
+        }
+
+        .quick-item {
+            min-width: 0;
+            height: 68px;
+            display: flex;
+            align-items: center;
+            gap: 14px;
+            padding: 8px;
+            border-radius: 6px;
+            cursor: pointer;
+        }
+
+        .quick-item:hover {
+            background: var(--hover);
+        }
+
+        .quick-item img {
+            width: 52px;
+            height: 52px;
+            border-radius: 4px;
+            object-fit: cover;
+            flex: 0 0 auto;
+        }
+
+        .song-info {
+            min-width: 0;
+            flex: 1;
+        }
+
+        .song-title {
+            font-size: 15px;
+            font-weight: 500;
+            line-height: 1.3;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .song-subtitle {
+            color: var(--muted);
+            font-size: 13px;
+            margin-top: 4px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .item-more {
+            width: 34px;
+            height: 34px;
+            display: grid;
+            place-items: center;
+            color: #aaa;
+            border-radius: 50%;
+            opacity: 0;
+        }
+
+        .quick-item:hover .item-more,
+        .list-item:hover .item-more {
+            opacity: 1;
+        }
+
+        .item-more:hover {
+            background: var(--hover);
+            color: #fff;
+        }
+
+        /* Horizontal shelves */
+
+        .shelf-wrap {
+            position: relative;
+        }
+
+        .shelf {
+            display: flex;
+            gap: 20px;
+            overflow-x: auto;
+            padding: 2px 0 16px;
+            scroll-behavior: smooth;
+            scroll-snap-type: x proximity;
+            scrollbar-width: thin;
+            scrollbar-color: #4a4a4a transparent;
+            cursor: grab;
+            user-select: none;
+            touch-action: pan-x;
+        }
+
+        .shelf::-webkit-scrollbar {
+            height: 7px;
+        }
+
+        .shelf::-webkit-scrollbar-track {
+            background: transparent;
+        }
+
+        .shelf::-webkit-scrollbar-thumb {
+            background: #4a4a4a;
+            border-radius: 8px;
+        }
+
+        .shelf:active,
+        .chips:active {
+            cursor: grabbing;
+        }
+
+        .shelf-card {
+            width: 190px;
+            min-width: 190px;
+            scroll-snap-align: start;
+            cursor: pointer;
+        }
+
+        .thumb {
+            position: relative;
+            width: 190px;
+            height: 107px;
+            border-radius: 8px;
+            overflow: hidden;
+            background: #181818;
+            margin-bottom: 10px;
+        }
+
+        .thumb img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            display: block;
+            transition: transform .20s, opacity .20s;
+        }
+
+        .shelf-card:hover .thumb img {
+            transform: scale(1.03);
+            opacity: .72;
+        }
+
+        .thumb-play {
+            position: absolute;
+            left: 50%;
+            top: 50%;
+            width: 48px;
+            height: 48px;
+            transform: translate(-50%, -50%) scale(.9);
+            display: grid;
+            place-items: center;
+            border-radius: 50%;
+            background: #fff;
+            color: #111;
+            opacity: 0;
+            transition: opacity .18s, transform .18s;
+        }
+
+        .shelf-card:hover .thumb-play {
+            opacity: 1;
+            transform: translate(-50%, -50%) scale(1);
+        }
+
+        .shelf-title {
+            font-size: 15px;
+            line-height: 1.3;
+            font-weight: 500;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+        }
+
+        .shelf-subtitle {
+            margin-top: 4px;
+            color: var(--muted);
+            font-size: 13px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .shelf-arrow {
+            position: absolute;
+            z-index: 4;
+            top: 50%;
+            transform: translateY(-60%);
+            width: 42px;
+            height: 42px;
+            display: grid;
+            place-items: center;
+            border-radius: 50%;
+            background: rgba(33,33,33,.96);
+            color: #fff;
+            cursor: pointer;
+            box-shadow: 0 2px 10px rgba(0,0,0,.45);
+            opacity: 0;
+            transition: opacity .15s;
+        }
+
+        .shelf-wrap:hover .shelf-arrow {
+            opacity: 1;
+        }
+
+        .shelf-arrow.left {
+            left: -16px;
+        }
+
+        .shelf-arrow.right {
+            right: -16px;
+        }
+
+        /* Search result list */
+
+        .search-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(300px, 1fr));
+            gap: 2px 24px;
+        }
+
+        .list-item {
+            min-width: 0;
+            min-height: 68px;
+            display: flex;
+            align-items: center;
+            gap: 14px;
+            padding: 8px;
+            border-radius: 6px;
+            cursor: pointer;
+        }
+
+        .list-item:hover {
+            background: var(--hover);
+        }
+
+        .list-item img {
+            width: 52px;
+            height: 52px;
+            object-fit: cover;
+            border-radius: 4px;
+            flex: 0 0 auto;
+        }
+
+        .list-item-info {
+            min-width: 0;
+            flex: 1;
+        }
+
+        #loading-msg {
+            margin: 70px 0;
+            text-align: center;
+            color: var(--muted);
+            font-size: 15px;
+        }
+
+        /* ---------- PLAYER ---------- */
+
+        .player {
+            position: fixed;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            height: var(--player-height);
+            display: grid;
+            grid-template-columns: minmax(250px, 1fr) minmax(330px, 1.25fr) minmax(250px, 1fr);
+            align-items: center;
+            gap: 18px;
+            padding: 0 16px;
+            background: rgba(33,33,33,.98);
+            border-top: 1px solid #333;
+            z-index: 100;
+        }
+
+        .progress {
+            position: absolute;
+            left: 0;
+            right: 0;
+            top: -1px;
+            height: 3px;
+            background: #3d3d3d;
+            cursor: pointer;
+        }
+
+        .progress-fill {
+            height: 100%;
+            width: 0%;
+            background: var(--red);
+        }
+
+        .player-left,
+        .player-middle,
+        .player-right {
+            min-width: 0;
+            display: flex;
+            align-items: center;
+        }
+
+        .player-left {
+            gap: 15px;
+        }
+
+        .player-art {
+            width: 48px;
+            height: 48px;
+            border-radius: 4px;
+            object-fit: cover;
+            display: none;
+            flex: 0 0 auto;
+        }
+
+        .player-meta {
+            min-width: 0;
+        }
+
+        .player-title {
+            font-size: 14px;
+            font-weight: 500;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .player-artist {
+            color: var(--muted);
+            font-size: 13px;
+            margin-top: 4px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .player-middle {
+            justify-content: center;
+            gap: 18px;
+        }
+
+        .control {
+            width: 40px;
+            height: 40px;
+            display: grid;
+            place-items: center;
+            border-radius: 50%;
+            background: transparent;
+            color: #fff;
+            cursor: pointer;
+        }
+
+        .control:hover {
+            background: var(--hover);
+        }
+
+        .control.play {
+            width: 46px;
+            height: 46px;
+            font-size: 34px;
+        }
+
+        .time {
+            min-width: 74px;
+            color: #aaa;
+            font-size: 12px;
+            text-align: center;
+        }
+
+        .player-right {
+            justify-content: flex-end;
+            gap: 7px;
+        }
+
+        .toggle.active {
+            color: #fff;
+        }
+
+        .toggle.active .material-symbols-outlined {
+            color: #fff;
+        }
+
+        .volume {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            margin-left: 4px;
+        }
+
+        .volume-range {
+            width: 82px;
+            accent-color: #fff;
+            cursor: pointer;
+        }
+
+        /* ---------- MODAL / TOAST ---------- */
+
+        .modal-backdrop {
+            position: fixed;
+            inset: 0;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            background: rgba(0,0,0,.72);
+            z-index: 300;
+            padding: 20px;
+        }
+
+        .modal-backdrop.open {
+            display: flex;
+        }
+
+        .modal {
+            width: min(430px, 100%);
+            background: #282828;
+            border-radius: 12px;
+            box-shadow: 0 12px 45px rgba(0,0,0,.55);
+            padding: 22px;
+        }
+
+        .modal h2 {
+            font-size: 20px;
+            margin-bottom: 18px;
+        }
+
+        .modal input {
+            width: 100%;
+            height: 44px;
+            padding: 0 14px;
+            border-radius: 5px;
+            border: 1px solid #555;
+            outline: none;
+            background: #181818;
+            color: #fff;
+        }
+
+        .modal-actions {
+            display: flex;
+            justify-content: flex-end;
+            gap: 8px;
+            margin-top: 20px;
+        }
+
+        .modal-btn {
+            min-width: 82px;
+            height: 38px;
+            padding: 0 16px;
+            border-radius: 20px;
+            cursor: pointer;
+            color: #fff;
+            background: transparent;
+        }
+
+        .modal-btn:hover {
+            background: var(--hover);
+        }
+
+        .modal-btn.primary {
+            background: #fff;
+            color: #111;
+        }
+
+        #toast {
+            position: fixed;
+            left: 50%;
+            bottom: calc(var(--player-height) + 24px);
+            transform: translateX(-50%) translateY(12px);
+            background: #333;
+            color: #fff;
+            padding: 11px 16px;
+            border-radius: 6px;
+            font-size: 14px;
+            opacity: 0;
+            pointer-events: none;
+            transition: opacity .18s, transform .18s;
+            z-index: 400;
+        }
+
+        #toast.show {
+            opacity: 1;
+            transform: translateX(-50%) translateY(0);
+        }
+
+        /* ---------- RESPONSIVE ---------- */
+
+        @media (max-width: 1050px) {
+            .sidebar {
+                width: 78px;
+                min-width: 78px;
+                padding: 8px;
+            }
+
+            .nav-item {
+                justify-content: center;
+                padding: 0;
+                font-size: 0;
+            }
+
+            .menu-btn {
+                justify-content: center;
+                padding: 0;
+            }
+
+            .logo span:last-child,
+            .new-playlist,
+            .playlist-item,
+            .divider {
+                display: none;
+            }
+
+            .player {
+                grid-template-columns: 1fr 1fr 1fr;
+            }
+
+            .player-left {
+                min-width: 0;
+            }
+
+            .player-art {
+                display: none !important;
+            }
+
+            .volume-range {
+                display: none;
+            }
+        }
+
+        @media (max-width: 760px) {
             :root {
-                --yt-bg: #030303; --yt-surface: #212121; --yt-hover: #ffffff1a;
-                --yt-text: #ffffff; --yt-sec: #aaaaaa; --yt-brand: #ff0000;
+                --player-height: 82px;
             }
-            * { box-sizing: border-box; margin: 0; padding: 0; }
-            body { font-family: 'Roboto', sans-serif; background-color: var(--yt-bg); color: var(--yt-text); display: flex; height: 100vh; overflow: hidden; }
-            
-            .sidebar { width: 240px; min-width: 240px; background-color: var(--yt-bg); display: flex; flex-direction: column; height: calc(100vh - 72px); padding: 12px; overflow-y: auto; z-index: 50; }
-            .sidebar::-webkit-scrollbar { width: 8px; }
-            .sidebar::-webkit-scrollbar-thumb { background: #333; border-radius: 4px; }
-            .menu-btn { display: flex; align-items: center; gap: 16px; padding: 12px 16px; margin-bottom: 24px; cursor: pointer; }
-            .logo { display: flex; align-items: center; gap: 4px; font-size: 22px; font-weight: 700; letter-spacing: -1px; }
-            .logo .material-symbols-rounded { color: var(--yt-brand); font-size: 28px; }
-            .nav-item { display: flex; align-items: center; gap: 16px; padding: 0 16px; height: 48px; border-radius: 8px; cursor: pointer; font-size: 15px; font-weight: 500; color: var(--yt-text); opacity: 0.8; transition: background 0.2s, opacity 0.2s; }
-            .nav-item.active, .nav-item:hover { background-color: var(--yt-surface); opacity: 1; }
-            .divider { height: 1px; background-color: #333; margin: 16px 0; }
-            .new-playlist { display: flex; align-items: center; gap: 12px; height: 36px; padding: 0 16px; border-radius: 18px; background-color: var(--yt-hover); width: fit-content; font-size: 14px; font-weight: 500; cursor: pointer; margin-bottom: 16px; margin-left: 12px; }
-            .playlist-item { display: flex; flex-direction: column; padding: 8px 16px; cursor: pointer; border-radius: 8px; }
-            .playlist-item:hover { background-color: var(--yt-hover); }
-            .pl-title { font-size: 14px; margin-bottom: 2px; }
-            .pl-subtitle { font-size: 12px; color: var(--yt-sec); display: flex; align-items: center; gap: 4px;}
-            
-            .main-container { flex: 1; display: flex; flex-direction: column; height: calc(100vh - 72px); position: relative; }
-            
-            .topbar { height: 64px; display: flex; align-items: center; justify-content: space-between; padding: 0 32px; background-color: rgba(3, 3, 3, 0.9); backdrop-filter: blur(10px); position: absolute; top: 0; left: 0; right: 0; z-index: 1000; }
-            .search-box { display: flex; align-items: center; gap: 12px; background-color: var(--yt-surface); border: 1px solid #333; border-radius: 8px; padding: 0 16px; height: 40px; width: 480px; color: var(--yt-sec); cursor: text; }
-            .search-box input { background: transparent; border: none; outline: none; color: white; width: 100%; height: 100%; font-size: 15px; }
-            .top-icons { display: flex; align-items: center; gap: 20px; }
-            .profile-pic { width: 32px; height: 32px; border-radius: 50%; background: #4a148c; display: flex; justify-content: center; align-items: center; font-weight: bold; }
 
-            .content { flex: 1; overflow-y: auto; padding: 80px 32px 40px 32px; position: relative; z-index: 1; }
-            .content::-webkit-scrollbar { width: 10px; }
-            .content::-webkit-scrollbar-thumb { background: #444; border-radius: 5px; }
-
-            .chips-container { display: flex; gap: 12px; margin-bottom: 40px; overflow-x: auto; padding-bottom: 8px; -webkit-overflow-scrolling: touch; touch-action: pan-x; cursor: grab; user-select: none; }
-            .chips-container::-webkit-scrollbar { display: none; }
-            .chips-container:active { cursor: grabbing; }
-            .chip { background-color: var(--yt-surface); border: 1px solid #333; padding: 8px 16px; border-radius: 8px; font-size: 14px; font-weight: 500; color: rgba(255,255,255,0.9); cursor: pointer; white-space: nowrap; transition: 0.2s; }
-            .chip:hover { background-color: #333; }
-
-            .section-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; margin-top: 40px;}
-            .section-title { font-size: 26px; font-weight: 700; letter-spacing: -0.5px;}
-            .btn-outline { border: 1px solid #333; border-radius: 18px; padding: 6px 16px; font-size: 14px; font-weight: 500; cursor: pointer; }
-
-            .list-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(350px, 1fr)); gap: 16px; }
-            .list-item { display: flex; align-items: center; gap: 16px; padding: 8px; border-radius: 4px; cursor: pointer; }
-            .list-item:hover { background-color: var(--yt-hover); }
-            .list-item img { width: 48px; height: 48px; border-radius: 4px; object-fit: cover; }
-            .list-item-info { display: flex; flex-direction: column; overflow: hidden; flex: 1;}
-            .list-item-title { font-size: 15px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 4px; }
-            .list-item-subtitle { font-size: 14px; color: var(--yt-sec); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-
-            .carousel { display: flex; gap: 24px; overflow-x: auto; scroll-snap-type: x mandatory; padding-bottom: 16px; margin-right: -32px; padding-right: 32px; -webkit-overflow-scrolling: touch; touch-action: pan-x; cursor: grab; user-select: none; }
-            
-            .carousel::-webkit-scrollbar { height: 8px; display: block; }
-            .carousel::-webkit-scrollbar-thumb { background: #444; border-radius: 4px; }
-            .carousel::-webkit-scrollbar-track { background: transparent; }
-            .carousel:active { cursor: grabbing; }
-            
-            .card { min-width: 200px; width: 200px; cursor: pointer; scroll-snap-align: start; }
-            .card .img-wrapper { position: relative; width: 100%; aspect-ratio: 16/9; margin-bottom: 12px; border-radius: 8px; overflow: hidden;}
-            .card img { width: 100%; height: 100%; object-fit: cover; transition: opacity 0.2s; }
-            .card:hover img { opacity: 0.6; }
-            .play-overlay { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: white; opacity: 0; transition: opacity 0.2s; font-size: 40px !important;}
-            .card:hover .play-overlay { opacity: 1; }
-            .card-title { font-size: 15px; font-weight: 500; margin-bottom: 4px; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-            .card-subtitle { font-size: 14px; color: var(--yt-sec); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-
-            .player-bar { position: fixed; bottom: 0; left: 0; right: 0; height: 72px; background-color: var(--yt-surface); border-top: 1px solid #333; display: flex; align-items: center; justify-content: space-between; padding: 0 16px; z-index: 2000; }
-            .player-controls { display: flex; align-items: center; gap: 16px; width: 250px; }
-            .player-controls .material-symbols-rounded { font-size: 28px; cursor: pointer; color: var(--yt-text); opacity: 0.9;}
-            .player-controls .play-btn { font-size: 40px; }
-            .time-text { font-size: 12px; color: var(--yt-sec); }
-            .player-center { display: flex; align-items: center; gap: 16px; flex: 1; justify-content: center; }
-            .player-center img { width: 40px; height: 40px; border-radius: 4px; object-fit: cover; display: none;}
-            .player-center-info { display: flex; flex-direction: column; overflow: hidden; max-width: 400px; text-align: left; }
-            .p-title { font-size: 14px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-            .p-artist { font-size: 13px; color: var(--yt-sec); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: flex; align-items: center; gap: 8px;}
-            .player-right { display: flex; align-items: center; gap: 16px; width: 250px; justify-content: flex-end; color: var(--yt-sec);}
-            .player-right .material-symbols-outlined { cursor: pointer; font-size: 20px;}
-            .player-right .material-symbols-outlined:hover { color: white; }
-
-            #loading-msg { text-align: center; color: var(--yt-sec); margin-top: 100px; font-size: 16px; }
-            .progress-bar-container { position: absolute; top: -1px; left: 0; right: 0; height: 2px; background: #333; cursor: pointer;}
-            .progress-bar-fill { height: 100%; background: #ff0000; width: 0%; transition: width 0.3s;}
-            
-            @media (max-width: 768px) {
-                .sidebar { display: none; }
-                .search-box { width: 100%; }
-                .top-icons { display: none; }
+            .sidebar {
+                display: none;
             }
-        </style>
-    </head>
-    <body>
 
-        <div class="sidebar">
-            <div class="menu-btn"><span class="material-symbols-outlined">menu</span><div class="logo"><span class="material-symbols-rounded">play_circle</span><span>Music</span></div></div>
-            <div class="nav-item active" onclick="loadHomeData()"><span class="material-symbols-rounded">home</span> Home</div>
-            <div class="nav-item"><span class="material-symbols-outlined">explore</span> Explore</div>
-            <div class="nav-item"><span class="material-symbols-outlined">library_music</span> Library</div>
-            <div class="divider"></div>
-            <div class="new-playlist"><span class="material-symbols-outlined" style="font-size: 18px;">add</span> New playlist</div>
-            <div class="playlist-item"><div class="pl-title">Liked Music</div><div class="pl-subtitle"><span class="material-symbols-rounded">push_pin</span> Auto playlist</div></div>
-            <div class="playlist-item"><div class="pl-title">Episodes for Later</div><div class="pl-subtitle">Auto playlist</div></div>
-        </div>
+            .main {
+                height: calc(100vh - var(--player-height));
+            }
 
-        <div class="main-container">
-            <div class="topbar">
-                <div class="search-box">
-                    <span class="material-symbols-outlined">search</span>
-                    <input type="text" id="search-input" placeholder="Search songs, albums, artists, podcasts">
-                </div>
-                <div class="top-icons">
-                    <span class="material-symbols-outlined" style="cursor:pointer;">cast</span>
-                    <div class="profile-pic">R</div>
-                </div>
-            </div>
+            .topbar {
+                height: 62px;
+                padding: 0 12px;
+            }
 
-            <div class="content">
-                <div class="chips-container scroll-area">
-                    <div class="chip">Podcasts</div><div class="chip">Workout</div><div class="chip">Feel good</div>
-                    <div class="chip">Romance</div><div class="chip">Party</div><div class="chip">Energize</div>
-                    <div class="chip">Relax</div><div class="chip">Commute</div><div class="chip">Sad</div>
-                </div>
+            .search-box {
+                width: 100%;
+            }
 
-                <div id="loading-msg">Fetching your personal music data...</div>
-                <div id="dynamic-content"></div>
+            .top-icons {
+                display: none;
+            }
+
+            .content {
+                padding: 74px 14px 35px;
+            }
+
+            .quick-grid,
+            .search-grid {
+                grid-template-columns: 1fr;
+            }
+
+            .section-title {
+                font-size: 22px;
+            }
+
+            .shelf-card,
+            .thumb {
+                width: 165px;
+                min-width: 165px;
+            }
+
+            .thumb {
+                height: 93px;
+            }
+
+            .shelf {
+                gap: 14px;
+            }
+
+            .shelf-arrow {
+                display: none;
+            }
+
+            .player {
+                grid-template-columns: 1fr auto;
+                gap: 8px;
+                padding: 0 10px;
+            }
+
+            .player-middle {
+                justify-content: flex-end;
+                gap: 2px;
+            }
+
+            .player-middle .time {
+                display: none;
+            }
+
+            .player-right {
+                display: none;
+            }
+
+            .player-left {
+                gap: 9px;
+            }
+
+            .player-title {
+                font-size: 13px;
+            }
+
+            .player-artist {
+                font-size: 12px;
+            }
+
+            .player-left .player-art {
+                display: block !important;
+                width: 44px;
+                height: 44px;
+            }
+
+            .control {
+                width: 38px;
+                height: 38px;
+            }
+
+            .control.play {
+                width: 42px;
+                height: 42px;
+            }
+        }
+    </style>
+</head>
+
+<body>
+<div class="app">
+
+    <aside class="sidebar">
+        <div class="menu-btn" id="menu-btn">
+            <span class="material-symbols-outlined">menu</span>
+            <div class="logo">
+                <span class="material-symbols-rounded">play_circle</span>
+                <span>Music</span>
             </div>
         </div>
 
-        <div class="player-bar">
-            <div class="progress-bar-container"><div class="progress-bar-fill" id="progress-fill"></div></div>
-            <div class="player-controls">
-                <span class="material-symbols-rounded" id="prev-btn" title="Previous">skip_previous</span>
-                <span class="material-symbols-rounded play-btn" id="main-play-btn" title="Play/Pause">play_arrow</span>
-                <span class="material-symbols-rounded" id="next-btn" title="Next">skip_next</span>
-                <span class="time-text">0:00 / 0:00</span>
-            </div>
-            <div class="player-center">
-                <img id="player-img" src="" alt="">
-                <div class="player-center-info">
-                    <div class="p-title" id="player-title">Not Playing</div>
-                    <div class="p-artist" id="player-artist">Send a song to Alexa</div>
-                </div>
-                <div style="display:flex; gap:12px; margin-left:20px; color:#aaa;">
-                    <span class="material-symbols-outlined" style="cursor:pointer; font-size:20px;">thumb_up</span>
-                    <span class="material-symbols-outlined" style="cursor:pointer; font-size:20px;">thumb_down</span>
-                    <span class="material-symbols-outlined" style="cursor:pointer; font-size:20px;">more_vert</span>
-                </div>
-            </div>
-            <div class="player-right">
-                <span class="material-symbols-outlined">volume_up</span>
-                <span class="material-symbols-outlined">repeat</span>
-                <span class="material-symbols-outlined">shuffle</span>
-                <span class="material-symbols-outlined" style="margin-left: 8px;">open_in_full</span>
+        <div class="nav-item active" data-nav="home" onclick="loadHomeData()">
+            <span class="material-symbols-rounded">home</span>
+            <span>Home</span>
+        </div>
+
+        <div class="nav-item" data-nav="explore" onclick="toast('Explore is ready for search')">
+            <span class="material-symbols-outlined">explore</span>
+            <span>Explore</span>
+        </div>
+
+        <div class="nav-item" data-nav="library" onclick="showLibrary()">
+            <span class="material-symbols-outlined">library_music</span>
+            <span>Library</span>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="new-playlist" onclick="openPlaylistModal()">
+            <span class="material-symbols-outlined" style="font-size:19px">add</span>
+            <span>New playlist</span>
+        </div>
+
+        <div id="playlist-sidebar"></div>
+
+        <div class="playlist-item" onclick="showLiked()">
+            <div class="pl-title">Liked Music</div>
+            <div class="pl-subtitle">
+                <span class="material-symbols-rounded" style="font-size:16px">push_pin</span>
+                Auto playlist
             </div>
         </div>
 
-        <script>
-            // Robust horizontal scrolling: wheel, trackpad and mouse/touch drag.
-            document.addEventListener('wheel', function(e) {
-                const el = e.target.closest('.carousel, .chips-container');
-                if (!el || el.scrollWidth <= el.clientWidth) return;
-                const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-                if (delta !== 0) { e.preventDefault(); el.scrollLeft += delta; }
-            }, { passive: false });
+        <div class="playlist-item">
+            <div class="pl-title">Episodes for Later</div>
+            <div class="pl-subtitle">Auto playlist</div>
+        </div>
+    </aside>
 
-            function initHorizontalScrollers() {
-                document.querySelectorAll('.carousel, .chips-container').forEach(el => {
-                    el.style.cursor = 'grab';
-                    let down = false, startX = 0, startScroll = 0;
-                    el.addEventListener('pointerdown', e => {
-                        down = true; startX = e.clientX; startScroll = el.scrollLeft;
-                        el.setPointerCapture?.(e.pointerId); el.style.cursor = 'grabbing';
-                    });
-                    el.addEventListener('pointermove', e => {
-                        if (!down) return;
-                        el.scrollLeft = startScroll - (e.clientX - startX);
-                    });
-                    const stop = () => { down = false; el.style.cursor = 'grab'; };
-                    el.addEventListener('pointerup', stop);
-                    el.addEventListener('pointercancel', stop);
-                    el.addEventListener('pointerleave', stop);
-                });
-            }
+    <main class="main">
 
-            // Handle Real Search
-            document.getElementById('search-input').addEventListener('keypress', async function (e) {
-                if (e.key === 'Enter') {
-                    let query = this.value.trim();
-                    if(query !== "") {
-                        document.getElementById('loading-msg').style.display = 'block';
-                        document.getElementById('loading-msg').innerText = `Searching for "${query}"...`;
-                        document.getElementById('dynamic-content').innerHTML = '';
-                        
-                        try {
-                            const response = await fetch('/api/search_remote?q=' + encodeURIComponent(query));
-                            const data = await response.json();
-                            
-                            document.getElementById('loading-msg').style.display = 'none';
-                            
-                            if (data.success && data.songs.length > 0) {
-                                let html = `<div class="section-header"><div class="section-title">Search Results</div></div><div class="list-grid">`;
-                                data.songs.forEach(song => {
-                                    const safeTitle = song.title.replace(/'/g, "\\'");
-                                    const safeArtist = song.artist.replace(/'/g, "\\'");
-                                    const safeThumb = song.thumbnail.replace(/'/g, "\\'");
-                                    html += `
-                                    <div class="list-item" onclick="playSong('${song.video_id}', '${safeTitle}', '${safeArtist}', '${safeThumb}')">
-                                        <img src="${song.thumbnail}" loading="lazy">
-                                        <div class="list-item-info">
-                                            <div class="list-item-title">${song.title}</div>
-                                            <div class="list-item-subtitle">${song.artist}</div>
-                                        </div>
-                                    </div>`;
-                                });
-                                html += `</div>`;
-                                document.getElementById('dynamic-content').innerHTML = html;
-                            } else {
-                                document.getElementById('dynamic-content').innerHTML = '<div style="color:#aaa; text-align:center; font-size: 16px; margin-top: 20px;">No songs found. Try a different search.</div>';
-                            }
-                        } catch(err) {
-                            document.getElementById('loading-msg').innerText = 'Search failed.';
-                        }
-                    }
-                }
-            });
+        <header class="topbar">
+            <div class="search-box">
+                <span class="material-symbols-outlined">search</span>
+                <input
+                    id="search-input"
+                    autocomplete="off"
+                    type="text"
+                    placeholder="Search songs, albums, artists, podcasts"
+                >
+            </div>
 
-            async function loadHomeData() {
-                document.getElementById('search-input').value = "";
-                document.getElementById('loading-msg').style.display = 'block';
-                document.getElementById('loading-msg').innerText = 'Fetching your personal music data...';
-                document.getElementById('dynamic-content').innerHTML = '';
-                
-                try {
-                    const response = await fetch('/api/home_data');
-                    const data = await response.json();
-                    
-                    document.getElementById('loading-msg').style.display = 'none';
-                    let finalHtml = '';
-                    
-                    if (data.success && data.sections.length > 0) {
-                        data.sections.forEach((section, index) => {
-                            let isQuickPicks = section.section_title.toLowerCase().includes("quick picks");
-                            finalHtml += `
-                                <div class="section-header">
-                                    <div class="section-title">${section.section_title}</div>
-                                </div>`;
-                                
-                            if (isQuickPicks || index === 0) {
-                                finalHtml += `<div class="list-grid">`;
-                                section.songs.forEach(song => {
-                                    const safeTitle = song.title.replace(/'/g, "\\'");
-                                    const safeArtist = song.artist.replace(/'/g, "\\'");
-                                    const safeThumb = song.thumbnail.replace(/'/g, "\\'");
-                                    finalHtml += `
-                                    <div class="list-item" onclick="playSong('${song.video_id}', '${safeTitle}', '${safeArtist}', '${safeThumb}')">
-                                        <img src="${song.thumbnail}" loading="lazy">
-                                        <div class="list-item-info">
-                                            <div class="list-item-title">${song.title}</div>
-                                            <div class="list-item-subtitle">${song.artist}</div>
-                                        </div>
-                                    </div>`;
-                                });
-                                finalHtml += `</div>`;
-                            } else {
-                                finalHtml += `<div class="carousel">`;
-                                section.songs.forEach(song => {
-                                    const safeTitle = song.title.replace(/'/g, "\\'");
-                                    const safeArtist = song.artist.replace(/'/g, "\\'");
-                                    const safeThumb = song.thumbnail.replace(/'/g, "\\'");
-                                    finalHtml += `
-                                    <div class="card" onclick="playSong('${song.video_id}', '${safeTitle}', '${safeArtist}', '${safeThumb}')">
-                                        <div class="img-wrapper">
-                                            <img src="${song.thumbnail}" loading="lazy">
-                                            <span class="material-symbols-rounded play-overlay">play_arrow</span>
-                                        </div>
-                                        <div class="card-title">${song.title}</div>
-                                        <div class="card-subtitle">${song.artist}</div>
-                                    </div>`;
-                                });
-                                finalHtml += `</div>`;
-                            }
-                        });
-                        document.getElementById('dynamic-content').innerHTML = finalHtml;
-                    } else {
-                        document.getElementById('dynamic-content').innerHTML = '<div style="color:#aaa;">No data found.</div>';
-                    }
-                } catch (error) {
-                    document.getElementById('loading-msg').innerText = 'Failed to load data.';
-                }
-            }
+            <div class="top-icons">
+                <div class="icon-button" title="Cast">
+                    <span class="material-symbols-outlined">cast</span>
+                </div>
+                <div class="profile">R</div>
+            </div>
+        </header>
 
-            let currentVideoId = null;
-            let isRemotePlaying = false;
+        <section class="content" id="content">
 
-            function updatePlayButton() {
-                document.getElementById('main-play-btn').innerText = isRemotePlaying ? 'pause' : 'play_arrow';
-            }
+            <div class="chips-wrap">
+                <div class="chips drag-scroll">
+                    <div class="chip">Podcasts</div>
+                    <div class="chip">Workout</div>
+                    <div class="chip">Feel good</div>
+                    <div class="chip">Romance</div>
+                    <div class="chip">Party</div>
+                    <div class="chip">Energize</div>
+                    <div class="chip">Relax</div>
+                    <div class="chip">Commute</div>
+                    <div class="chip">Sad</div>
+                </div>
+            </div>
 
-            async function queueRemoteCommand(command, videoId = null) {
-                const response = await fetch('/api/remote_control', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ command, video_id: videoId })
-                });
-                if (!response.ok) throw new Error('Remote command failed');
-                return response.json();
-            }
+            <div id="loading-msg">Fetching your personal music data...</div>
+            <div id="dynamic-content"></div>
 
-            async function playSong(videoId, title, artist, thumbUrl) {
-                currentVideoId = videoId;
-                isRemotePlaying = true;
-                updatePlayButton();
-                document.getElementById('player-img').src = thumbUrl;
-                document.getElementById('player-img').style.display = 'block';
-                document.getElementById('player-title').innerText = title;
-                document.getElementById('player-artist').innerHTML = `${artist} &nbsp;•&nbsp; <span style="color:#ff0000;">Connecting to Alexa...</span>`;
-                document.getElementById('progress-fill').style.width = '10%';
+        </section>
+    </main>
+</div>
 
-                try {
-                    await queueRemoteCommand('play', videoId);
-                    document.getElementById('player-artist').innerHTML = `${artist} &nbsp;•&nbsp; Playing on ESP32 Speaker`;
-                    document.getElementById('progress-fill').style.width = '30%';
-                } catch (error) {
-                    isRemotePlaying = false; updatePlayButton();
-                    document.getElementById('player-artist').innerHTML = `${artist} &nbsp;•&nbsp; <span style="color:red;">Network Error</span>`;
-                }
-            }
+<!-- PLAYER -->
+<div class="player">
 
-            document.getElementById('main-play-btn').addEventListener('click', async () => {
-                if (!currentVideoId) return;
-                try {
-                    await queueRemoteCommand('toggle');
-                    isRemotePlaying = !isRemotePlaying;
+    <div class="progress" id="progress-bar" title="Playback progress">
+        <div class="progress-fill" id="progress-fill"></div>
+    </div>
+
+    <div class="player-left">
+        <img id="player-img" class="player-art" src="" alt="">
+        <div class="player-meta">
+            <div class="player-title" id="player-title">Not Playing</div>
+            <div class="player-artist" id="player-artist">Send a song to Alexa</div>
+        </div>
+
+        <button class="control" id="like-btn" title="Like">
+            <span class="material-symbols-outlined">thumb_up</span>
+        </button>
+        <button class="control" id="dislike-btn" title="Dislike">
+            <span class="material-symbols-outlined">thumb_down</span>
+        </button>
+        <button class="control" id="more-btn" title="More">
+            <span class="material-symbols-outlined">more_vert</span>
+        </button>
+    </div>
+
+    <div class="player-middle">
+        <button class="control" id="prev-btn" title="Previous">
+            <span class="material-symbols-rounded">skip_previous</span>
+        </button>
+
+        <button class="control play" id="main-play-btn" title="Play/Pause">
+            <span class="material-symbols-rounded">play_arrow</span>
+        </button>
+
+        <button class="control" id="next-btn" title="Next">
+            <span class="material-symbols-rounded">skip_next</span>
+        </button>
+
+        <div class="time" id="time-text">0:00</div>
+    </div>
+
+    <div class="player-right">
+
+        <button class="control" id="repeat-btn" title="Repeat">
+            <span class="material-symbols-outlined">repeat</span>
+        </button>
+
+        <button class="control" id="shuffle-btn" title="Shuffle">
+            <span class="material-symbols-outlined">shuffle</span>
+        </button>
+
+        <div class="volume">
+            <button class="control" id="volume-btn" title="Volume">
+                <span class="material-symbols-outlined" id="volume-icon">volume_up</span>
+            </button>
+            <input
+                id="volume-range"
+                class="volume-range"
+                type="range"
+                min="0"
+                max="100"
+                value="80"
+            >
+        </div>
+
+        <button class="control" id="fullscreen-btn" title="Full screen">
+            <span class="material-symbols-outlined">open_in_full</span>
+        </button>
+    </div>
+</div>
+
+<!-- PLAYLIST MODAL -->
+<div class="modal-backdrop" id="playlist-modal">
+    <div class="modal">
+        <h2>Create new playlist</h2>
+        <input id="playlist-name" maxlength="40" placeholder="Playlist name">
+        <div class="modal-actions">
+            <button class="modal-btn" onclick="closePlaylistModal()">Cancel</button>
+            <button class="modal-btn primary" onclick="createPlaylist()">Create</button>
+        </div>
+    </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+    /* =========================================================
+       State
+       ========================================================= */
+
+    let currentVideoId = null;
+    let currentTitle = "";
+    let currentArtist = "";
+    let currentThumb = "";
+
+    let isRemotePlaying = false;
+    let isRepeat = false;
+    let isShuffle = false;
+    let isMuted = false;
+
+    let playQueue = [];
+    let queueIndex = -1;
+
+    let progressTimer = null;
+    let progressValue = 0;
+
+    const $ = id => document.getElementById(id);
+
+    /* =========================================================
+       Helpers
+       ========================================================= */
+
+    function escapeHtml(value) {
+        return String(value ?? "")
+            .replaceAll("&", "&amp;")
+            .replaceAll("<", "&lt;")
+            .replaceAll(">", "&gt;")
+            .replaceAll('"', "&quot;")
+            .replaceAll("'", "&#039;");
+    }
+
+    function escapeAttr(value) {
+        return String(value ?? "")
+            .replaceAll("\\\\", "\\\\\\\\")
+            .replaceAll("'", "\\\\'");
+    }
+
+    function toast(message) {
+        const el = $("toast");
+        el.innerText = message;
+        el.classList.add("show");
+        clearTimeout(window.__toastTimer);
+        window.__toastTimer = setTimeout(
+            () => el.classList.remove("show"),
+            2200
+        );
+    }
+
+    function formatTime(seconds) {
+        seconds = Math.max(0, Math.floor(seconds || 0));
+        const m = Math.floor(seconds / 60);
+        const s = String(seconds % 60).padStart(2, "0");
+        return `${m}:${s}`;
+    }
+
+    function updatePlayButton() {
+        $("main-play-btn").innerHTML = `
+            <span class="material-symbols-rounded">
+                ${isRemotePlaying ? "pause" : "play_arrow"}
+            </span>
+        `;
+    }
+
+    function updateProgress(value) {
+        progressValue = Math.max(0, Math.min(100, value));
+        $("progress-fill").style.width = progressValue + "%";
+        $("time-text").innerText =
+            progressValue > 0
+                ? formatTime(progressValue * 2.67)
+                : "0:00";
+    }
+
+    function startVisualProgress() {
+        clearInterval(progressTimer);
+        progressValue = 0;
+        updateProgress(0);
+
+        progressTimer = setInterval(() => {
+            if (!isRemotePlaying) return;
+
+            progressValue += 0.18;
+
+            if (progressValue >= 100) {
+                if (isRepeat && currentVideoId) {
+                    progressValue = 0;
+                    queueRemoteCommand("play", currentVideoId)
+                        .catch(() => {});
+                } else {
+                    clearInterval(progressTimer);
+                    isRemotePlaying = false;
                     updatePlayButton();
-                } catch (e) { console.error('Play/Pause error:', e); }
+                }
+            }
+
+            updateProgress(progressValue);
+        }, 1000);
+    }
+
+    /* =========================================================
+       Remote control
+       ========================================================= */
+
+    async function queueRemoteCommand(command, videoId = null) {
+        const response = await fetch("/api/remote_control", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+                command,
+                video_id: videoId
+            })
+        });
+
+        if (!response.ok) {
+            throw new Error("Remote command failed");
+        }
+
+        return response.json();
+    }
+
+    async function playSong(
+        videoId,
+        title,
+        artist,
+        thumbUrl,
+        sourceQueue = null
+    ) {
+        currentVideoId = videoId;
+        currentTitle = title;
+        currentArtist = artist;
+        currentThumb = thumbUrl || "";
+
+        if (Array.isArray(sourceQueue) && sourceQueue.length) {
+            playQueue = sourceQueue;
+
+            queueIndex = playQueue.findIndex(
+                s => s.video_id === videoId
+            );
+
+            if (queueIndex < 0) queueIndex = 0;
+        }
+
+        isRemotePlaying = true;
+        updatePlayButton();
+
+        if (currentThumb) {
+            $("player-img").src = currentThumb;
+            $("player-img").style.display = "block";
+        }
+
+        $("player-title").innerText = currentTitle;
+        $("player-artist").innerHTML =
+            `${escapeHtml(currentArtist || "Unknown")} ` +
+            `&nbsp;•&nbsp; ` +
+            `<span style="color:#ff0000">Connecting to Alexa...</span>`;
+
+        try {
+            await queueRemoteCommand("play", videoId);
+
+            $("player-artist").innerHTML =
+                `${escapeHtml(currentArtist || "Unknown")} ` +
+                `&nbsp;•&nbsp; ` +
+                `<span style="color:#fff">Playing on ESP32 Speaker</span>`;
+
+            startVisualProgress();
+
+        } catch (error) {
+            isRemotePlaying = false;
+            updatePlayButton();
+
+            $("player-artist").innerHTML =
+                `${escapeHtml(currentArtist || "Unknown")} ` +
+                `&nbsp;•&nbsp; ` +
+                `<span style="color:#f55">Network Error</span>`;
+
+            toast("Could not reach ESP32");
+        }
+    }
+
+    async function playRelative(direction) {
+        if (!playQueue.length) {
+            toast("Choose a song first");
+            return;
+        }
+
+        if (isShuffle && playQueue.length > 1) {
+            let next;
+            do {
+                next = Math.floor(
+                    Math.random() * playQueue.length
+                );
+            } while (next === queueIndex);
+
+            queueIndex = next;
+
+        } else {
+
+            queueIndex += direction;
+
+            if (isRepeat) {
+                queueIndex =
+                    (queueIndex + playQueue.length)
+                    % playQueue.length;
+            } else if (
+                queueIndex < 0 ||
+                queueIndex >= playQueue.length
+            ) {
+                queueIndex = Math.max(
+                    0,
+                    Math.min(
+                        playQueue.length - 1,
+                        queueIndex
+                    )
+                );
+
+                toast(
+                    direction > 0
+                        ? "End of queue"
+                        : "Start of queue"
+                );
+
+                return;
+            }
+        }
+
+        const song = playQueue[queueIndex];
+
+        if (song) {
+            await playSong(
+                song.video_id,
+                song.title,
+                song.artist,
+                song.thumbnail,
+                playQueue
+            );
+        }
+    }
+
+    /* =========================================================
+       Home rendering
+       ========================================================= */
+
+    function renderSongObject(song, queue) {
+        const q = encodeURIComponent(
+            JSON.stringify(queue)
+        );
+
+        return `
+            <div
+                class="quick-item"
+                onclick='playSong(
+                    ${JSON.stringify(song.video_id)},
+                    ${JSON.stringify(song.title || "Unknown")},
+                    ${JSON.stringify(song.artist || "Unknown")},
+                    ${JSON.stringify(song.thumbnail || "")},
+                    ${q ? "JSON.parse(decodeURIComponent(" + JSON.stringify(q) + "))" : "null"}
+                )'
+            >
+                <img
+                    src="${escapeHtml(song.thumbnail || "")}"
+                    loading="lazy"
+                    alt=""
+                >
+
+                <div class="song-info">
+                    <div class="song-title">
+                        ${escapeHtml(song.title || "Unknown")}
+                    </div>
+
+                    <div class="song-subtitle">
+                        ${escapeHtml(song.artist || "Unknown")}
+                    </div>
+                </div>
+
+                <button
+                    class="item-more"
+                    onclick="event.stopPropagation(); toast('More options coming soon')"
+                    title="More"
+                >
+                    <span class="material-symbols-outlined">more_vert</span>
+                </button>
+            </div>
+        `;
+    }
+
+    function renderShelfSong(song, queue) {
+        const q = encodeURIComponent(
+            JSON.stringify(queue)
+        );
+
+        return `
+            <div
+                class="shelf-card"
+                onclick='playSong(
+                    ${JSON.stringify(song.video_id)},
+                    ${JSON.stringify(song.title || "Unknown")},
+                    ${JSON.stringify(song.artist || "Unknown")},
+                    ${JSON.stringify(song.thumbnail || "")},
+                    JSON.parse(decodeURIComponent(${JSON.stringify(q)}))
+                )'
+            >
+                <div class="thumb">
+                    <img
+                        src="${escapeHtml(song.thumbnail || "")}"
+                        loading="lazy"
+                        alt=""
+                    >
+                    <div class="thumb-play">
+                        <span class="material-symbols-rounded">
+                            play_arrow
+                        </span>
+                    </div>
+                </div>
+
+                <div class="shelf-title">
+                    ${escapeHtml(song.title || "Unknown")}
+                </div>
+
+                <div class="shelf-subtitle">
+                    ${escapeHtml(song.artist || "Unknown")}
+                </div>
+            </div>
+        `;
+    }
+
+    function renderSection(section, index) {
+        const songs = Array.isArray(section.songs)
+            ? section.songs
+            : [];
+
+        if (!songs.length) return "";
+
+        const queue = songs.map(s => ({
+            video_id: s.video_id,
+            title: s.title,
+            artist: s.artist,
+            thumbnail: s.thumbnail
+        }));
+
+        const isQuick =
+            index === 0 ||
+            String(section.section_title || "")
+                .toLowerCase()
+                .includes("quick picks");
+
+        const title =
+            escapeHtml(
+                section.section_title || "Recommended"
+            );
+
+        if (isQuick) {
+            return `
+                <section class="section">
+                    <div class="section-header">
+                        <div class="section-title">${title}</div>
+                    </div>
+
+                    <div class="quick-grid">
+                        ${songs.map(
+                            s => renderSongObject(s, queue)
+                        ).join("")}
+                    </div>
+                </section>
+            `;
+        }
+
+        const shelfId =
+            "shelf-" +
+            Math.random()
+                .toString(36)
+                .slice(2);
+
+        return `
+            <section class="section">
+                <div class="section-header">
+                    <div class="section-title">${title}</div>
+
+                    <div class="section-actions">
+                        <button
+                            class="round-btn"
+                            onclick="scrollShelf('${shelfId}', -1)"
+                            title="Scroll left"
+                        >
+                            <span class="material-symbols-outlined">
+                                chevron_left
+                            </span>
+                        </button>
+
+                        <button
+                            class="round-btn"
+                            onclick="scrollShelf('${shelfId}', 1)"
+                            title="Scroll right"
+                        >
+                            <span class="material-symbols-outlined">
+                                chevron_right
+                            </span>
+                        </button>
+                    </div>
+                </div>
+
+                <div class="shelf-wrap">
+                    <div
+                        class="shelf drag-scroll"
+                        id="${shelfId}"
+                    >
+                        ${songs.map(
+                            s => renderShelfSong(s, queue)
+                        ).join("")}
+                    </div>
+
+                    <button
+                        class="shelf-arrow left"
+                        onclick="scrollShelf('${shelfId}', -1)"
+                    >
+                        <span class="material-symbols-outlined">
+                            chevron_left
+                        </span>
+                    </button>
+
+                    <button
+                        class="shelf-arrow right"
+                        onclick="scrollShelf('${shelfId}', 1)"
+                    >
+                        <span class="material-symbols-outlined">
+                            chevron_right
+                        </span>
+                    </button>
+                </div>
+            </section>
+        `;
+    }
+
+    async function loadHomeData() {
+        $("search-input").value = "";
+        $("loading-msg").style.display = "block";
+        $("loading-msg").innerText =
+            "Fetching your personal music data...";
+        $("dynamic-content").innerHTML = "";
+
+        setActiveNav("home");
+
+        try {
+            const response =
+                await fetch("/api/home_data");
+
+            const data = await response.json();
+
+            $("loading-msg").style.display = "none";
+
+            if (
+                data.success &&
+                Array.isArray(data.sections) &&
+                data.sections.length
+            ) {
+                $("dynamic-content").innerHTML =
+                    data.sections
+                        .map(renderSection)
+                        .join("");
+
+                initDragScroll();
+                return;
+            }
+
+            $("dynamic-content").innerHTML =
+                `<div style="color:#aaa">
+                    No personal music data found.
+                </div>`;
+
+        } catch (error) {
+            $("loading-msg").innerText =
+                "Failed to load music data.";
+        }
+    }
+
+    /* =========================================================
+       Search
+       ========================================================= */
+
+    $("search-input").addEventListener(
+        "keydown",
+        async function(e) {
+
+            if (e.key !== "Enter") return;
+
+            const query = this.value.trim();
+
+            if (!query) {
+                loadHomeData();
+                return;
+            }
+
+            $("loading-msg").style.display = "block";
+            $("loading-msg").innerText =
+                `Searching for "${query}"...`;
+
+            $("dynamic-content").innerHTML = "";
+
+            try {
+
+                const response =
+                    await fetch(
+                        "/api/search_remote?q=" +
+                        encodeURIComponent(query)
+                    );
+
+                const data = await response.json();
+
+                $("loading-msg").style.display = "none";
+
+                if (
+                    data.success &&
+                    Array.isArray(data.songs) &&
+                    data.songs.length
+                ) {
+
+                    const queue =
+                        data.songs.map(s => ({
+                            video_id: s.video_id,
+                            title: s.title,
+                            artist: s.artist,
+                            thumbnail: s.thumbnail
+                        }));
+
+                    const html = `
+                        <section class="section">
+                            <div class="section-header">
+                                <div class="section-title">
+                                    Search results
+                                </div>
+                            </div>
+
+                            <div class="search-grid">
+                                ${
+                                    data.songs.map(
+                                        s => `
+                                            <div
+                                                class="list-item"
+                                                onclick='playSong(
+                                                    ${JSON.stringify(s.video_id)},
+                                                    ${JSON.stringify(s.title)},
+                                                    ${JSON.stringify(s.artist)},
+                                                    ${JSON.stringify(s.thumbnail || "")},
+                                                    ${JSON.stringify(queue)}
+                                                )'
+                                            >
+                                                <img
+                                                    src="${escapeHtml(s.thumbnail || "")}"
+                                                    loading="lazy"
+                                                    alt=""
+                                                >
+
+                                                <div class="list-item-info">
+                                                    <div class="song-title">
+                                                        ${escapeHtml(s.title)}
+                                                    </div>
+                                                    <div class="song-subtitle">
+                                                        ${escapeHtml(s.artist)}
+                                                    </div>
+                                                </div>
+
+                                                <button
+                                                    class="item-more"
+                                                    onclick="event.stopPropagation(); toast('More options coming soon')"
+                                                >
+                                                    <span class="material-symbols-outlined">
+                                                        more_vert
+                                                    </span>
+                                                </button>
+                                            </div>
+                                        `
+                                    ).join("")
+                                }
+                            </div>
+                        </section>
+                    `;
+
+                    $("dynamic-content").innerHTML = html;
+
+                } else {
+
+                    $("dynamic-content").innerHTML =
+                        `<div style="
+                            color:#aaa;
+                            text-align:center;
+                            margin-top:50px;
+                        ">
+                            No songs found.
+                        </div>`;
+                }
+
+            } catch (error) {
+
+                $("loading-msg").innerText =
+                    "Search failed.";
+            }
+        }
+    );
+
+    /* =========================================================
+       Shelf scrolling
+       ========================================================= */
+
+    function scrollShelf(id, direction) {
+        const shelf = $(id);
+        if (!shelf) return;
+
+        shelf.scrollBy({
+            left: direction * 620,
+            behavior: "smooth"
+        });
+    }
+
+    /* =========================================================
+       Drag / touch horizontal scrolling
+       ========================================================= */
+
+    function initDragScroll() {
+
+        document.querySelectorAll(".drag-scroll")
+            .forEach(el => {
+
+                if (el.dataset.dragReady === "1") {
+                    return;
+                }
+
+                el.dataset.dragReady = "1";
+
+                let down = false;
+                let startX = 0;
+                let startScroll = 0;
+
+                el.addEventListener(
+                    "pointerdown",
+                    e => {
+
+                        down = true;
+                        startX = e.clientX;
+                        startScroll = el.scrollLeft;
+
+                        el.setPointerCapture?.(
+                            e.pointerId
+                        );
+
+                        el.style.cursor = "grabbing";
+                    }
+                );
+
+                el.addEventListener(
+                    "pointermove",
+                    e => {
+
+                        if (!down) return;
+
+                        el.scrollLeft =
+                            startScroll -
+                            (e.clientX - startX);
+                    }
+                );
+
+                const stop = () => {
+                    down = false;
+                    el.style.cursor = "grab";
+                };
+
+                el.addEventListener(
+                    "pointerup",
+                    stop
+                );
+
+                el.addEventListener(
+                    "pointercancel",
+                    stop
+                );
+
+                el.addEventListener(
+                    "pointerleave",
+                    stop
+                );
             });
+    }
 
-            document.getElementById('prev-btn').addEventListener('click', () => console.log('Previous requires a queue.'));
-            document.getElementById('next-btn').addEventListener('click', () => console.log('Next requires a queue.'));
+    document.addEventListener(
+        "wheel",
+        e => {
 
-            loadHomeData().then(() => initHorizontalScrollers());
+            const shelf =
+                e.target.closest(
+                    ".shelf, .chips"
+                );
 
-        </script>
-    </body>
-    </html>
+            if (
+                !shelf ||
+                shelf.scrollWidth <= shelf.clientWidth
+            ) {
+                return;
+            }
+
+            if (
+                Math.abs(e.deltaY) >
+                Math.abs(e.deltaX)
+            ) {
+
+                e.preventDefault();
+
+                shelf.scrollLeft += e.deltaY;
+            }
+        },
+        { passive: false }
+    );
+
+    /* =========================================================
+       Player buttons
+       ========================================================= */
+
+    $("main-play-btn").addEventListener(
+        "click",
+        async () => {
+
+            if (!currentVideoId) {
+                toast("Choose a song first");
+                return;
+            }
+
+            try {
+
+                await queueRemoteCommand("toggle");
+
+                isRemotePlaying =
+                    !isRemotePlaying;
+
+                updatePlayButton();
+
+            } catch (e) {
+
+                toast("ESP32 command failed");
+            }
+        }
+    );
+
+    $("prev-btn").addEventListener(
+        "click",
+        () => playRelative(-1)
+    );
+
+    $("next-btn").addEventListener(
+        "click",
+        () => playRelative(1)
+    );
+
+    $("repeat-btn").addEventListener(
+        "click",
+        () => {
+
+            isRepeat = !isRepeat;
+
+            $("repeat-btn")
+                .classList.toggle(
+                    "active",
+                    isRepeat
+                );
+
+            toast(
+                isRepeat
+                    ? "Repeat on"
+                    : "Repeat off"
+            );
+        }
+    );
+
+    $("shuffle-btn").addEventListener(
+        "click",
+        () => {
+
+            isShuffle = !isShuffle;
+
+            $("shuffle-btn")
+                .classList.toggle(
+                    "active",
+                    isShuffle
+                );
+
+            toast(
+                isShuffle
+                    ? "Shuffle on"
+                    : "Shuffle off"
+            );
+        }
+    );
+
+    $("volume-range").addEventListener(
+        "input",
+        e => {
+
+            const value =
+                Number(e.target.value);
+
+            $("volume-icon").innerText =
+                value === 0
+                    ? "volume_off"
+                    : value < 50
+                        ? "volume_down"
+                        : "volume_up";
+
+            /*
+             * The current ESP32 API does not expose a volume
+             * command, so this controls the remote UI state only.
+             */
+        }
+    );
+
+    $("volume-btn").addEventListener(
+        "click",
+        () => {
+
+            isMuted = !isMuted;
+
+            $("volume-icon").innerText =
+                isMuted
+                    ? "volume_off"
+                    : "volume_up";
+
+            $("volume-range").value =
+                isMuted ? 0 : 80;
+        }
+    );
+
+    $("progress-bar").addEventListener(
+        "click",
+        e => {
+
+            if (!currentVideoId) return;
+
+            const rect =
+                $("progress-bar")
+                    .getBoundingClientRect();
+
+            const percent =
+                ((e.clientX - rect.left) /
+                rect.width) * 100;
+
+            updateProgress(percent);
+        }
+    );
+
+    $("like-btn").addEventListener(
+        "click",
+        () => toast("Liked")
+    );
+
+    $("dislike-btn").addEventListener(
+        "click",
+        () => toast("Not interested")
+    );
+
+    $("more-btn").addEventListener(
+        "click",
+        () => toast("More options")
+    );
+
+    $("fullscreen-btn").addEventListener(
+        "click",
+        async () => {
+
+            try {
+
+                if (!document.fullscreenElement) {
+                    await document.documentElement
+                        .requestFullscreen();
+                } else {
+                    await document.exitFullscreen();
+                }
+
+            } catch (e) {
+                toast("Full screen unavailable");
+            }
+        }
+    );
+
+    /* =========================================================
+       Playlist UI
+       ========================================================= */
+
+    function getPlaylists() {
+        try {
+            return JSON.parse(
+                localStorage.getItem(
+                    "alexa_playlists"
+                ) || "[]"
+            );
+        } catch {
+            return [];
+        }
+    }
+
+    function savePlaylists(playlists) {
+        localStorage.setItem(
+            "alexa_playlists",
+            JSON.stringify(playlists)
+        );
+    }
+
+    function renderPlaylists() {
+
+        const box =
+            $("playlist-sidebar");
+
+        if (!box) return;
+
+        box.innerHTML =
+            getPlaylists()
+                .map(
+                    p => `
+                        <div
+                            class="playlist-item"
+                            onclick="openPlaylist('${escapeAttr(p.id)}')"
+                        >
+                            <div class="pl-title">
+                                ${escapeHtml(p.name)}
+                            </div>
+                            <div class="pl-subtitle">
+                                ${p.songs.length} songs
+                            </div>
+                        </div>
+                    `
+                )
+                .join("");
+    }
+
+    function openPlaylistModal() {
+
+        $("playlist-modal")
+            .classList.add("open");
+
+        $("playlist-name").value = "";
+
+        setTimeout(
+            () => $("playlist-name").focus(),
+            50
+        );
+    }
+
+    function closePlaylistModal() {
+        $("playlist-modal")
+            .classList.remove("open");
+    }
+
+    function createPlaylist() {
+
+        const name =
+            $("playlist-name")
+                .value
+                .trim();
+
+        if (!name) {
+            toast("Enter a playlist name");
+            return;
+        }
+
+        const playlists =
+            getPlaylists();
+
+        playlists.push({
+            id:
+                Date.now().toString(36),
+            name,
+            songs: []
+        });
+
+        savePlaylists(playlists);
+        renderPlaylists();
+        closePlaylistModal();
+
+        toast("Playlist created");
+    }
+
+    function openPlaylist(id) {
+
+        const playlist =
+            getPlaylists()
+                .find(p => p.id === id);
+
+        if (!playlist) return;
+
+        setActiveNav("library");
+
+        $("loading-msg").style.display =
+            "none";
+
+        if (!playlist.songs.length) {
+
+            $("dynamic-content").innerHTML =
+                `<div style="
+                    color:#aaa;
+                    margin-top:50px;
+                    text-align:center;
+                ">
+                    "${escapeHtml(playlist.name)}"
+                    is empty.
+                </div>`;
+
+            return;
+        }
+
+        const queue =
+            playlist.songs;
+
+        $("dynamic-content").innerHTML = `
+            <section class="section">
+                <div class="section-header">
+                    <div class="section-title">
+                        ${escapeHtml(playlist.name)}
+                    </div>
+                </div>
+
+                <div class="search-grid">
+                    ${queue.map(s => `
+                        <div
+                            class="list-item"
+                            onclick='playSong(
+                                ${JSON.stringify(s.video_id)},
+                                ${JSON.stringify(s.title)},
+                                ${JSON.stringify(s.artist)},
+                                ${JSON.stringify(s.thumbnail || "")},
+                                ${JSON.stringify(queue)}
+                            )'
+                        >
+                            <img
+                                src="${escapeHtml(s.thumbnail || "")}"
+                                alt=""
+                            >
+
+                            <div class="list-item-info">
+                                <div class="song-title">
+                                    ${escapeHtml(s.title)}
+                                </div>
+
+                                <div class="song-subtitle">
+                                    ${escapeHtml(s.artist)}
+                                </div>
+                            </div>
+                        </div>
+                    `).join("")}
+                </div>
+            </section>
+        `;
+    }
+
+    function showLibrary() {
+        setActiveNav("library");
+        renderPlaylists();
+        toast("Your playlists are on the left");
+    }
+
+    function showLiked() {
+        toast("Liked Music is handled by your YTMusic account");
+    }
+
+    $("playlist-modal").addEventListener(
+        "click",
+        e => {
+            if (e.target === $("playlist-modal")) {
+                closePlaylistModal();
+            }
+        }
+    );
+
+    $("playlist-name").addEventListener(
+        "keydown",
+        e => {
+            if (e.key === "Enter") {
+                createPlaylist();
+            }
+        }
+    );
+
+    /* =========================================================
+       Navigation
+       ========================================================= */
+
+    function setActiveNav(name) {
+
+        document
+            .querySelectorAll(".nav-item")
+            .forEach(el => {
+
+                el.classList.toggle(
+                    "active",
+                    el.dataset.nav === name
+                );
+            });
+    }
+
+    /* =========================================================
+       Boot
+       ========================================================= */
+
+    renderPlaylists();
+    initDragScroll();
+    loadHomeData();
+</script>
+
+</body>
+</html>
     """
     return HTMLResponse(content=html_content)
 
