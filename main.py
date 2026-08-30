@@ -135,6 +135,8 @@ async def science_status():
         "magnetic_field": geomag_model is not None,
         "wmm_model": "WMM2025" if geomag_model is not None else None,
         "india_data": True,
+        "isro_bhoonidhi": bool(BHOONIDHI_USER_ID and BHOONIDHI_PASSWORD),
+        "isro_vedas": bool(VEDAS_API_KEY),
         "remote_ui_changed": False,
         "tts_changed": False,
         "drive_changed": False,
@@ -449,6 +451,10 @@ async def science_query(q: str, city: str="Barasat"):
     if not text:
         raise HTTPException(status_code=400, detail="q is required")
 
+    isro_result = await science_query_with_isro(text, city)
+    if isro_result is not None:
+        return isro_result
+
     # Eclipse / astronomy calendar
     if any(k in text for k in ["solar eclipse", "lunar eclipse", "next eclipse", "upcoming eclipse", "eclipse date", "eclipse time", "eclipse"]):
         data = await nasa_eclipses(8)
@@ -458,11 +464,11 @@ async def science_query(q: str, city: str="Barasat"):
             answer = f"The next listed eclipse is a {e.get('type')} on {e.get('date')} at about {e.get('greatest_utc')} UTC. {e.get('region','')}"
         else:
             answer = "I could not find a future eclipse in the current NASA calendar."
-        return {"success": True, "category": "eclipse", "answer": answer, "data": data}
+        return {"success": True, "category": "eclipse", "api": "NASA", "answer": answer, "data": data}
 
     if any(k in text for k in ["current time", "local time", "what time", "clock time", "time in"]):
         data = await science_time(city)
-        return {"success": True, "category": "time", "answer": f"The current local time in {city} is {data['formatted']}.", "data": data}
+        return {"success": True, "category": "time", "api": "Open-Meteo", "answer": f"The current local time in {city} is {data['formatted']}.", "data": data}
 
     # Space / solar
     if any(k in text for k in ["solar flare", "solar activity", "cme", "coronal mass", "geomagnetic storm", "space weather"]):
@@ -471,18 +477,18 @@ async def science_query(q: str, city: str="Barasat"):
         cmes = data.get("coronal_mass_ejections", []) if isinstance(data, dict) else []
         storms = data.get("geomagnetic_storms", []) if isinstance(data, dict) else []
         answer = f"In the last seven days, NASA DONKI reports {len(flares)} solar flares, {len(cmes)} coronal mass ejections, and {len(storms)} geomagnetic storm records."
-        return {"success": True, "category": "space_weather", "answer": answer, "data": data}
+        return {"success": True, "category": "space_weather", "api": "NASA", "answer": answer, "data": data}
 
     if any(k in text for k in ["asteroid", "near earth object", "neo"]):
         data = await nasa_neo(3)
         count = sum(len(v) for v in data.get("near_earth_objects", {}).values()) if isinstance(data, dict) else 0
         answer = f"NASA's near Earth object feed contains {count} asteroid close-approach records for the next three days."
-        return {"success": True, "category": "asteroids", "answer": answer, "data": data}
+        return {"success": True, "category": "asteroids", "api": "NASA", "answer": answer, "data": data}
 
     if any(k in text for k in ["exoplanet", "habitable planet", "habitable exoplanet"]):
         data = await nasa_exoplanets(True, 10)
         answer = f"NASA's Exoplanet Archive returned {len(data) if isinstance(data, list) else 0} candidate records matching the broad temperature, radius, and size filter. This is a screening filter, not proof of habitability or life."
-        return {"success": True, "category": "exoplanets", "answer": answer, "data": data}
+        return {"success": True, "category": "exoplanets", "api": "NASA", "answer": answer, "data": data}
 
     # Magnetic field
     if any(k in text for k in ["magnetic field", "geomagnetic", "magnetic strength", "magnetic declination", "magnetic inclination"]):
@@ -493,46 +499,483 @@ async def science_query(q: str, city: str="Barasat"):
             f"{data['total_intensity_nT']:.0f} nanotesla, declination {data['declination_deg']:.2f} degrees, "
             f"and inclination {data['inclination_deg']:.2f} degrees."
         )
-        return {"success": True, "category": "magnetic_field", "answer": answer, "data": data}
+        return {"success": True, "category": "magnetic_field", "api": "WMM2025", "answer": answer, "data": data}
 
     # Air / AQI
     if any(k in text for k in ["aqi", "air quality", "pollution", "pm2.5", "pm 2.5"]):
         data = await earth_air(city, 1)
         cur = data.get("air_quality", {}).get("current", {})
         answer = f"The current US AQI for {city} is {cur.get('us_aqi', 'unavailable')}, with PM2.5 at {cur.get('pm2_5', 'unavailable')} micrograms per cubic metre."
-        return {"success": True, "category": "air_quality", "answer": answer, "data": data}
+        return {"success": True, "category": "air_quality", "api": "Open-Meteo", "answer": answer, "data": data}
 
     # Weather / India city conditions
     if any(k in text for k in ["weather", "temperature", "forecast", "rain", "humidity", "wind"]):
         data = await earth_weather(city, 3)
         cur = data.get("weather", {}).get("current", {})
         answer = f"In {city}, the current temperature is {cur.get('temperature_2m', 'unavailable')} degrees Celsius, humidity is {cur.get('relative_humidity_2m', 'unavailable')} percent, and wind speed is {cur.get('wind_speed_10m', 'unavailable')} kilometres per hour."
-        return {"success": True, "category": "weather", "answer": answer, "data": data}
+        return {"success": True, "category": "weather", "api": "Open-Meteo", "answer": answer, "data": data}
 
     # Earthquake / disaster
     if any(k in text for k in ["earthquake", "earthquakes", "quake", "seismic"]):
         data = await earth_earthquakes(3.0, 7, True)
         features = data.get("features", []) if isinstance(data, dict) else []
         answer = f"USGS lists {len(features)} earthquakes of magnitude 3 or greater inside the approximate India bounding box during the last seven days."
-        return {"success": True, "category": "earthquakes", "answer": answer, "data": data}
+        return {"success": True, "category": "earthquakes", "api": "USGS", "answer": answer, "data": data}
 
     # Life / habitability
     if any(k in text for k in ["life chance", "life probability", "habitable place", "habitability", "where can life"]):
         data = await earth_habitability(city)
         answer = f"For {city}, the present-condition habitability heuristic is {data['score']} out of 100. This is not a probability that life exists; it is only a rough environmental screening score."
-        return {"success": True, "category": "habitability", "answer": answer, "data": data}
+        return {"success": True, "category": "habitability", "api": "Open-Meteo", "answer": answer, "data": data}
 
     # India combined fallback
     if "india" in text or "indian" in text:
         data = await india_snapshot(city)
         answer = f"I can provide India's live science snapshot for {city}, including weather, air quality, recent earthquakes, and the local WMM2025 magnetic field estimate."
-        return {"success": True, "category": "india", "answer": answer, "data": data}
+        return {"success": True, "category": "india", "api": "Open-Meteo + USGS + WMM2025", "answer": answer, "data": data}
 
     return {
         "success": False,
         "category": "unknown",
+        "api": "Router",
         "answer": "I can answer space, solar weather, asteroids, exoplanets, Earth weather, air quality, earthquakes, magnetic field, habitability screening, and India science questions.",
     }
+
+
+# ==========================================
+# 🇮🇳 ISRO / NRSC — BHOONIDHI + VEDAS
+# ==========================================
+# Credentials and API keys are read ONLY from environment variables.
+# Nothing here is hard-coded so Render/.env can hold the secrets.
+BHOONIDHI_API_BASE = os.getenv(
+    "BHOONIDHI_API_BASE",
+    "https://bhoonidhi-api.nrsc.gov.in"
+).rstrip("/")
+BHOONIDHI_USER_ID = os.getenv("BHOONIDHI_USER_ID", "").strip()
+BHOONIDHI_PASSWORD = os.getenv("BHOONIDHI_PASSWORD", "")
+BHOONIDHI_TOKEN = os.getenv("BHOONIDHI_ACCESS_TOKEN", "").strip()
+BHOONIDHI_REFRESH_TOKEN = os.getenv("BHOONIDHI_REFRESH_TOKEN", "").strip()
+
+VEDAS_API_KEY = os.getenv("VEDAS_API_KEY", "").strip()
+VEDAS_WMS_URL = os.getenv(
+    "VEDAS_WMS_URL",
+    "https://vedas.sac.gov.in/vapi/ridam_server3/wms/"
+).strip()
+
+_bhoonidhi_access_token = BHOONIDHI_TOKEN or None
+_bhoonidhi_refresh_token = BHOONIDHI_REFRESH_TOKEN or None
+_bhoonidhi_token_expires_at = 0.0
+_bhoonidhi_auth_lock = asyncio.Lock()
+
+
+async def _bhoonidhi_token(force_refresh: bool=False):
+    """Get/reuse a Bhoonidhi JWT. Never login for every request."""
+    global _bhoonidhi_access_token, _bhoonidhi_refresh_token, _bhoonidhi_token_expires_at
+
+    import time
+
+    async with _bhoonidhi_auth_lock:
+        if (
+            not force_refresh
+            and _bhoonidhi_access_token
+            and time.time() < (_bhoonidhi_token_expires_at - 60)
+        ):
+            return _bhoonidhi_access_token
+
+        if not BHOONIDHI_USER_ID or not BHOONIDHI_PASSWORD:
+            raise HTTPException(
+                status_code=503,
+                detail="Bhoonidhi credentials are not configured in environment variables."
+            )
+
+        payload = {
+            "userId": BHOONIDHI_USER_ID,
+            "password": BHOONIDHI_PASSWORD,
+            "grant_type": "refresh_token" if _bhoonidhi_refresh_token else "password",
+        }
+        if _bhoonidhi_refresh_token:
+            payload["refresh_token"] = _bhoonidhi_refresh_token
+
+        async with httpx.AsyncClient(follow_redirects=True, timeout=25.0) as client:
+            response = await client.post(
+                f"{BHOONIDHI_API_BASE}/auth/token",
+                json=payload,
+            )
+
+        if response.status_code != 200 and _bhoonidhi_refresh_token:
+            # Refresh token may have expired; fall back to username/password login.
+            payload = {
+                "userId": BHOONIDHI_USER_ID,
+                "password": BHOONIDHI_PASSWORD,
+                "grant_type": "password",
+            }
+            async with httpx.AsyncClient(follow_redirects=True, timeout=25.0) as client:
+                response = await client.post(
+                    f"{BHOONIDHI_API_BASE}/auth/token",
+                    json=payload,
+                )
+
+        if response.status_code != 200:
+            detail = response.text[:1000]
+            raise HTTPException(
+                status_code=response.status_code,
+                detail=f"Bhoonidhi authentication failed: {detail}"
+            )
+
+        data = response.json()
+        _bhoonidhi_access_token = str(data.get("access_token") or "").strip()
+        _bhoonidhi_refresh_token = str(data.get("refresh_token") or _bhoonidhi_refresh_token or "").strip()
+
+        expires_in = int(data.get("expires_in") or 1200)
+        _bhoonidhi_token_expires_at = time.time() + max(60, expires_in)
+
+        if not _bhoonidhi_access_token:
+            raise HTTPException(status_code=502, detail="Bhoonidhi returned no access token.")
+
+        return _bhoonidhi_access_token
+
+
+async def bhoonidhi_request(
+    method: str,
+    path: str,
+    *,
+    params=None,
+    json_body=None,
+    timeout: float=30.0,
+):
+    """Authenticated Bhoonidhi request with one automatic 401 re-login."""
+    token = await _bhoonidhi_token()
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+    }
+
+    async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
+        response = await client.request(
+            method,
+            f"{BHOONIDHI_API_BASE}{path}",
+            params=params,
+            json=json_body,
+            headers=headers,
+        )
+
+        if response.status_code == 401:
+            token = await _bhoonidhi_token(force_refresh=True)
+            headers["Authorization"] = f"Bearer {token}"
+            response = await client.request(
+                method,
+                f"{BHOONIDHI_API_BASE}{path}",
+                params=params,
+                json=json_body,
+                headers=headers,
+            )
+
+    if response.status_code >= 400:
+        try:
+            detail = response.json()
+        except Exception:
+            detail = response.text[:1500]
+        raise HTTPException(status_code=response.status_code, detail=detail)
+
+    content_type = response.headers.get("content-type", "")
+    if "application/json" in content_type:
+        return response.json()
+    return response.content
+
+
+@app.get("/api/science/isro/status")
+async def isro_status():
+    return {
+        "success": True,
+        "api": "ISRO",
+        "bhoonidhi": {
+            "configured": bool(BHOONIDHI_USER_ID and BHOONIDHI_PASSWORD),
+            "base_url": BHOONIDHI_API_BASE,
+            "token_cached": bool(_bhoonidhi_access_token),
+        },
+        "vedas": {
+            "configured": bool(VEDAS_API_KEY),
+            "wms_url": VEDAS_WMS_URL,
+        },
+    }
+
+
+@app.get("/api/science/isro/bhoonidhi/collections")
+async def bhoonidhi_collections():
+    data = await bhoonidhi_request("GET", "/data/collections")
+    return {"success": True, "api": "Bhoonidhi", "data": data}
+
+
+@app.get("/api/science/isro/bhoonidhi/collection/{collection_id}")
+async def bhoonidhi_collection(collection_id: str):
+    if not collection_id.strip():
+        raise HTTPException(status_code=400, detail="collection_id is required")
+    data = await bhoonidhi_request(
+        "GET", f"/data/collections/{urllib.parse.quote(collection_id.strip(), safe='')}"
+    )
+    return {"success": True, "api": "Bhoonidhi", "data": data}
+
+
+@app.get("/api/science/isro/bhoonidhi/items/{collection_id}")
+async def bhoonidhi_items(collection_id: str, limit: int=10):
+    limit = max(1, min(limit, 100))
+    data = await bhoonidhi_request(
+        "GET",
+        f"/data/collections/{urllib.parse.quote(collection_id.strip(), safe='')}/items",
+        params={"limit": limit},
+    )
+    return {"success": True, "api": "Bhoonidhi", "data": data}
+
+
+@app.get("/api/science/isro/bhoonidhi/item/{collection_id}/{item_id}")
+async def bhoonidhi_item(collection_id: str, item_id: str):
+    if not collection_id.strip() or not item_id.strip():
+        raise HTTPException(status_code=400, detail="collection_id and item_id are required")
+    data = await bhoonidhi_request(
+        "GET",
+        f"/data/collections/{urllib.parse.quote(collection_id.strip(), safe='')}/items/{urllib.parse.quote(item_id.strip(), safe='')}",
+    )
+    return {"success": True, "api": "Bhoonidhi", "data": data}
+
+
+@app.get("/api/science/isro/bhoonidhi/search")
+async def bhoonidhi_search(
+    collection: str | None=None,
+    bbox: str | None=None,
+    datetime_range: str | None=None,
+    limit: int=10,
+):
+    """STAC search wrapper for ISRO/NRSC Earth-observation products."""
+    limit = max(1, min(limit, 100))
+    params = {"limit": limit}
+
+    if collection:
+        params["collections"] = collection
+    if datetime_range:
+        params["datetime"] = datetime_range
+    if bbox:
+        params["bbox"] = bbox
+
+    data = await bhoonidhi_request(
+        "GET", "/data/search", params=params, timeout=40.0
+    )
+    return {
+        "success": True,
+        "api": "Bhoonidhi",
+        "category": "isro_earth_observation",
+        "data": data,
+    }
+
+
+@app.get("/api/science/isro/bhoonidhi/download")
+async def bhoonidhi_download(item_id: str, collection: str):
+    """Download an online Bhoonidhi product through the authenticated API."""
+    if not item_id.strip() or not collection.strip():
+        raise HTTPException(status_code=400, detail="item_id and collection are required")
+    content = await bhoonidhi_request(
+        "GET",
+        "/download",
+        params={"id": item_id.strip(), "collection": collection.strip()},
+        timeout=120.0,
+    )
+    if isinstance(content, dict):
+        return {"success": True, "api": "Bhoonidhi", "data": content}
+    return Response(
+        content=content,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{item_id.strip()}.dat"'},
+    )
+
+
+@app.get("/api/science/isro/vedas/wms-url")
+async def vedas_wms_url(
+    bbox: str,
+    service_name: str="sentinel2_NDVI_RGB",
+    dataset_id: str="T3S1P1",
+    from_time: str="",
+    to_time: str="",
+):
+    """Build a VEDAS WMS URL without exposing the VEDAS key to the ESP32."""
+    if not VEDAS_API_KEY:
+        raise HTTPException(status_code=503, detail="VEDAS_API_KEY is not configured")
+    if not bbox.strip():
+        raise HTTPException(status_code=400, detail="bbox is required")
+
+    # VEDAS publishes WMS samples through ridam_server3.  Keep the full key
+    # server-side; callers receive a backend URL instead of the raw credential.
+    args = [
+        f"r_merge_method:max",
+        f"g_merge_method:max",
+        f"b_merge_method:max",
+        f"r_dataset_id:{dataset_id}",
+        f"g_dataset_id:{dataset_id}",
+        f"b_dataset_id:{dataset_id}",
+    ]
+    if from_time:
+        args.extend([f"r_from_time:{from_time}", f"g_from_time:{from_time}", f"b_from_time:{from_time}"])
+    if to_time:
+        args.extend([f"r_to_time:{to_time}", f"g_to_time:{to_time}", f"b_to_time:{to_time}"])
+
+    params = {
+        "SERVICE": "WMS",
+        "VERSION": "1.3.0",
+        "REQUEST": "GetMap",
+        "FORMAT": "image/png",
+        "TRANSPARENT": "true",
+        "name": service_name,
+        "layers": "T0S0M1",
+        "PROJECTION": "EPSG:4326",
+        "ARGS": ";".join(args),
+        "STYLES": "",
+        "WIDTH": "512",
+        "HEIGHT": "512",
+        "CRS": "EPSG:4326",
+        "BBOX": bbox,
+        "X-API-KEY": VEDAS_API_KEY,
+    }
+    proxy_params = {
+        "bbox": bbox,
+        "service_name": service_name,
+        "dataset_id": dataset_id,
+    }
+    if from_time:
+        proxy_params["from_time"] = from_time
+    if to_time:
+        proxy_params["to_time"] = to_time
+
+    return {
+        "success": True,
+        "api": "VEDAS",
+        "category": "earth_observation",
+        "service": service_name,
+        "proxy_path": "/api/science/isro/vedas/wms?" + urllib.parse.urlencode(proxy_params),
+        "note": "VEDAS authentication stays server-side; the raw VEDAS API key is never returned to the ESP32/client.",
+    }
+
+
+@app.get("/api/science/isro/vedas/wms")
+async def vedas_wms(
+    bbox: str,
+    service_name: str="sentinel2_NDVI_RGB",
+    dataset_id: str="T3S1P1",
+    from_time: str="",
+    to_time: str="",
+):
+    """Proxy a VEDAS WMS image so the API key never reaches the ESP32."""
+    if not VEDAS_API_KEY:
+        raise HTTPException(status_code=503, detail="VEDAS_API_KEY is not configured")
+    if not bbox.strip():
+        raise HTTPException(status_code=400, detail="bbox is required")
+
+    args = [
+        "r_merge_method:max",
+        "g_merge_method:max",
+        "b_merge_method:max",
+        f"r_dataset_id:{dataset_id}",
+        f"g_dataset_id:{dataset_id}",
+        f"b_dataset_id:{dataset_id}",
+    ]
+    if from_time:
+        args.extend([f"r_from_time:{from_time}", f"g_from_time:{from_time}", f"b_from_time:{from_time}"])
+    if to_time:
+        args.extend([f"r_to_time:{to_time}", f"g_to_time:{to_time}", f"b_to_time:{to_time}"])
+
+    params = {
+        "SERVICE": "WMS",
+        "VERSION": "1.3.0",
+        "REQUEST": "GetMap",
+        "FORMAT": "image/png",
+        "TRANSPARENT": "true",
+        "name": service_name,
+        "layers": "T0S0M1",
+        "PROJECTION": "EPSG:4326",
+        "ARGS": ";".join(args),
+        "STYLES": "",
+        "WIDTH": "512",
+        "HEIGHT": "512",
+        "CRS": "EPSG:4326",
+        "BBOX": bbox,
+        "X-API-KEY": VEDAS_API_KEY,
+    }
+    headers = {
+        "Referer": "https://vedas.sac.gov.in",
+        "Origin": "https://vedas.sac.gov.in",
+        "Accept": "image/png,image/*;q=0.8,*/*;q=0.5",
+        "User-Agent": "SuperAlexa/1.0",
+    }
+    async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
+        response = await client.get(VEDAS_WMS_URL, params=params, headers=headers)
+    if response.status_code >= 400:
+        raise HTTPException(status_code=response.status_code, detail=response.text[:1000])
+    return Response(
+        content=response.content,
+        media_type=response.headers.get("content-type", "image/png"),
+        headers={"X-API-Source": "VEDAS"},
+    )
+
+
+# ==========================================
+# 🌍 SCIENCE ROUTER — ISRO SOURCE SELECTION
+# ==========================================
+async def science_query_with_isro(q: str, city: str="Barasat"):
+    """Route ISRO/EO requests before the legacy science router."""
+    text = (q or "").strip().lower()
+
+    isro_terms = [
+        "isro", "bhoonidhi", "vedas", "nisar", "earth observation",
+        "satellite image", "satellite imagery", "remote sensing",
+        "ndvi", "vegetation index", "sentinel satellite", "cartosat",
+        "oceansat", "resourcesat", "eos-04", "eos 04", "indian satellite",
+    ]
+    if not any(term in text for term in isro_terms):
+        return None
+
+    # VEDAS is best suited to image/vegetation/NDVI-style geospatial requests.
+    if any(term in text for term in ["vedas", "ndvi", "vegetation", "satellite image", "satellite imagery"]):
+        try:
+            loc = await geocode_place(city)
+            delta = 0.25
+            bbox = f"{loc['longitude']-delta},{loc['latitude']-delta},{loc['longitude']+delta},{loc['latitude']+delta}"
+            data = await vedas_wms_url(
+                bbox=bbox,
+                service_name="sentinel2_NDVI_RGB",
+                dataset_id="T3S1P1",
+            )
+            return {
+                "success": True,
+                "api": "VEDAS",
+                "category": "earth_observation",
+                "answer": f"VEDAS Earth-observation imagery is available for {city}. I can use its Sentinel-2 NDVI imagery service for this area.",
+                "data": data,
+            }
+        except Exception as exc:
+            logger.warning(f"[VEDAS] Query failed: {exc}")
+            # Continue to Bhoonidhi as a fallback.
+
+    collection = None
+    if "nisar" in text:
+        collection = "NISAR_SSAR_RSLC"
+    elif "sentinel" in text:
+        collection = "Sentinel-1A_SAR-IW_GRD"
+
+    try:
+        data = await bhoonidhi_search(collection=collection, limit=5)
+        return {
+            "success": True,
+            "api": "Bhoonidhi",
+            "category": "isro_earth_observation",
+            "answer": "Bhoonidhi has returned ISRO/NRSC Earth-observation satellite products matching the request.",
+            "data": data,
+        }
+    except Exception as exc:
+        logger.warning(f"[BHOONIDHI] Query failed: {exc}")
+        return {
+            "success": False,
+            "api": "Bhoonidhi",
+            "category": "isro_earth_observation",
+            "answer": f"I could not access Bhoonidhi right now: {exc}",
+            "data": {},
+        }
 
 
 # ==========================================
