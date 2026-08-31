@@ -34,15 +34,10 @@ tts_cache = {}
 current_remote_song = None
 
 # Remote playback state.
-# The ESP32 polls /api/check_remote_command and reports completion to
-# /api/remote_playback_finished.  This allows the queue to continue
-# automatically instead of relying on browser-side visual timing.
 remote_queue = []
 remote_queue_index = -1
 remote_playing_video_id = None
 
-# The physical ESP32 has no extra mode button, so the web remote controls it.
-# Supported modes: "alexa" (normal voice assistant) and "song" (remote music).
 device_mode = "alexa"
 pending_mode_announcement = None
 
@@ -72,8 +67,6 @@ async def health_check(): return {"status": "ok"}
 # ============================================================
 # 🌌 SUPER ALEXA — SPACE / EARTH / INDIA SCIENCE ENGINE
 # ============================================================
-# These endpoints are voice/backend APIs only.  The /remote UI is untouched.
-# NASA uses DEMO_KEY by default; set NASA_API_KEY in Render for higher limits.
 NASA_API_KEY = os.getenv("NASA_API_KEY", "DEMO_KEY")
 NASA_BASE_URL = "https://api.nasa.gov"
 OPEN_METEO_GEOCODING = "https://geocoding-api.open-meteo.com/v1/search"
@@ -143,7 +136,6 @@ async def science_status():
     }
 
 
-# ------------------------- NASA: APOD -------------------------
 @app.get("/api/science/nasa/apod")
 async def nasa_apod(date: str | None=None):
     params = {"api_key": NASA_API_KEY}
@@ -152,7 +144,6 @@ async def nasa_apod(date: str | None=None):
     return await science_get_json(f"{NASA_BASE_URL}/planetary/apod", params)
 
 
-# -------------------- NASA: Solar / Space Weather --------------------
 @app.get("/api/science/nasa/solar")
 async def nasa_solar(days: int=7):
     days = max(1, min(days, 30))
@@ -175,7 +166,6 @@ async def nasa_solar(days: int=7):
     return {"start": start.isoformat(), "end": end.isoformat(), **results}
 
 
-# ----------------------- NASA: Near Earth Objects -----------------------
 @app.get("/api/science/nasa/neo")
 async def nasa_neo(days: int=3):
     days = max(1, min(days, 7))
@@ -188,7 +178,6 @@ async def nasa_neo(days: int=3):
     )
 
 
-# ----------------------- NASA/JPL: Solar-system body -----------------------
 @app.get("/api/science/nasa/body")
 async def nasa_body(name: str):
     if not name.strip():
@@ -199,34 +188,24 @@ async def nasa_body(name: str):
     )
 
 
-# ----------------------- NASA Exoplanet Archive -----------------------
 @app.get("/api/science/nasa/exoplanets")
 async def nasa_exoplanets(habitable_only: bool=False, limit: int=10):
     limit = max(1, min(limit, 50))
-    # pscomppars is a NASA Exoplanet Archive consolidated table.
     columns = "pl_name,hostname,pl_rade,pl_bmasse,pl_orbper,pl_eqt,st_teff,sy_dist,discoverymethod"
     where = "pl_name is not null"
     if habitable_only:
-        # This is a candidate filter, NOT proof of life or habitability.
         where += " and pl_eqt between 200 and 350 and pl_rade between 0.5 and 2.0"
     query = f"select top {limit} {columns} from pscomppars where {where} order by pl_eqt"
-    return await science_get_json(
-        EXOPLANET_TAP,
-        {"query": query, "format": "json"},
-        timeout=30.0,
-    )
+    return await science_get_json(EXOPLANET_TAP, {"query": query, "format": "json"}, timeout=30.0)
 
 
-# ----------------------- NASA: Eclipse / Astronomy calendar -----------------------
 @app.get("/api/science/nasa/eclipses")
 async def nasa_eclipses(limit: int=8):
-    """Upcoming eclipse calendar based on NASA GSFC eclipse predictions."""
     from datetime import datetime, timezone
     limit = max(1, min(limit, 20))
-    # NASA GSFC catalogue values for the next eclipses from the current 2026 date.
     events = [
         {"date":"2027-02-06", "type":"Annular Solar Eclipse", "greatest_utc":"16:00:48", "magnitude":0.9281, "duration":"07m51s", "region":"South America, Antarctica, western and southern Africa"},
-        {"date":"2027-02-02", "type":"Penumbral Lunar Eclipse", "greatest_utc":"23:13:00", "region":"Americas, Europe, Africa, Asia, Australia, Antarctica"},
+        {"date":"2027-02-20", "type":"Penumbral Lunar Eclipse", "greatest_utc":"23:13:00", "region":"Americas, Europe, Africa, Asia, Australia, Antarctica"},
         {"date":"2027-07-18", "type":"Penumbral Lunar Eclipse", "greatest_utc":"16:03:00", "region":"Very limited visibility; mainly Pacific-region areas"},
         {"date":"2027-08-02", "type":"Total Solar Eclipse", "greatest_utc":"10:07:50", "magnitude":1.0790, "duration":"06m23s", "region":"North Africa, Europe, Middle East and parts of western/southern Asia"},
         {"date":"2027-08-17", "type":"Penumbral Lunar Eclipse", "greatest_utc":"07:14:59", "region":"Broad regions of the world; visibility depends on local night"},
@@ -234,8 +213,6 @@ async def nasa_eclipses(limit: int=8):
         {"date":"2028-07-22", "type":"Total Solar Eclipse", "greatest_utc":"02:56:40", "magnitude":1.0560, "duration":"05m10s", "region":"Southeast Asia, Indonesia, Australia and New Zealand"},
         {"date":"2029-01-14", "type":"Partial Solar Eclipse", "greatest_utc":"17:13:48", "magnitude":0.8714, "region":"Northern regions of the Americas"},
     ]
-    # Correct the 2027 lunar date from NASA's 2027 catalogue: Feb 20.
-    events[1]["date"] = "2027-02-20"
     now = datetime.now(timezone.utc)
     future = []
     for e in events:
@@ -250,11 +227,9 @@ async def nasa_eclipses(limit: int=8):
 
 @app.get("/api/science/time")
 async def science_time(city: str="Barasat"):
-    """Current local clock/timezone context for the requested place."""
     from datetime import datetime, timezone
     loc = await geocode_place(city)
     now_utc = datetime.now(timezone.utc)
-    # Open-Meteo geocoding provides an IANA timezone for the location.
     try:
         from zoneinfo import ZoneInfo
         local = now_utc.astimezone(ZoneInfo(loc.get("timezone") or "Asia/Kolkata"))
@@ -272,7 +247,6 @@ async def science_time(city: str="Barasat"):
     }
 
 
-# ----------------------- Earth: Weather -----------------------
 @app.get("/api/science/earth/weather")
 async def earth_weather(city: str="Barasat", forecast_days: int=3):
     loc = await geocode_place(city)
@@ -301,7 +275,6 @@ async def earth_weather(city: str="Barasat", forecast_days: int=3):
     return {"location": loc, "weather": data}
 
 
-# ----------------------- Earth: Air Quality -----------------------
 @app.get("/api/science/earth/air")
 async def earth_air(city: str="Barasat", forecast_days: int=1):
     loc = await geocode_place(city)
@@ -323,7 +296,6 @@ async def earth_air(city: str="Barasat", forecast_days: int=1):
     return {"location": loc, "air_quality": data}
 
 
-# ----------------------- Earth: Earthquakes -----------------------
 @app.get("/api/science/earth/earthquakes")
 async def earth_earthquakes(
     min_magnitude: float=2.5,
@@ -342,12 +314,10 @@ async def earth_earthquakes(
         "limit": 100,
     }
     if india_only:
-        # Approximate India bounding box; use for a national overview only.
         params.update({"minlatitude": 6, "maxlatitude": 37, "minlongitude": 68, "maxlongitude": 98})
     return await science_get_json(USGS_EQ, params, timeout=30.0)
 
 
-# ----------------------- Earth: Magnetic Field / WMM2025 -----------------------
 @app.get("/api/science/earth/magnetic")
 async def earth_magnetic(lat: float, lon: float, alt_km: float=0.0):
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
@@ -379,7 +349,6 @@ async def earth_magnetic(lat: float, lon: float, alt_km: float=0.0):
         raise HTTPException(status_code=500, detail=f"Magnetic calculation failed: {exc}")
 
 
-# ----------------------- Earth: heuristic habitability -----------------------
 @app.get("/api/science/earth/habitability")
 async def earth_habitability(city: str="Barasat"):
     loc = await geocode_place(city)
@@ -418,7 +387,6 @@ async def earth_habitability(city: str="Barasat"):
     }
 
 
-# ----------------------- India: combined live snapshot -----------------------
 @app.get("/api/science/india/snapshot")
 async def india_snapshot(city: str="Barasat"):
     loc = await geocode_place(city)
@@ -443,10 +411,67 @@ async def india_snapshot(city: str="Barasat"):
     }
 
 
-# ----------------------- Voice-friendly science router -----------------------
+# ==========================================
+# 🌍 SCIENCE ROUTER — FIXED PAYLOAD SIZES
+# ==========================================
+async def science_query_with_isro(q: str, city: str="Barasat"):
+    text = (q or "").strip().lower()
+
+    isro_terms = [
+        "isro", "bhoonidhi", "vedas", "nisar", "earth observation",
+        "satellite image", "satellite imagery", "remote sensing",
+        "ndvi", "vegetation index", "sentinel satellite", "cartosat",
+        "oceansat", "resourcesat", "eos-04", "eos 04", "indian satellite",
+    ]
+    if not any(term in text for term in isro_terms):
+        return None
+
+    if any(term in text for term in ["vedas", "ndvi", "vegetation", "satellite image", "satellite imagery"]):
+        try:
+            loc = await geocode_place(city)
+            delta = 0.25
+            bbox = f"{loc['longitude']-delta},{loc['latitude']-delta},{loc['longitude']+delta},{loc['latitude']+delta}"
+            await vedas_wms_url(
+                bbox=bbox,
+                service_name="sentinel2_NDVI_RGB",
+                dataset_id="T3S1P1",
+            )
+            return {
+                "success": True,
+                "api": "VEDAS",
+                "category": "earth_observation",
+                "answer": f"VEDAS Earth-observation imagery is available for {city}. I can use its Sentinel-2 NDVI imagery service for this area."
+            }
+        except Exception as exc:
+            logger.warning(f"[VEDAS] Query failed: {exc}")
+
+    collection = None
+    if "nisar" in text:
+        collection = "NISAR_SSAR_RSLC"
+    elif "sentinel" in text:
+        collection = "Sentinel-1A_SAR-IW_GRD"
+
+    try:
+        await bhoonidhi_search(collection=collection, limit=5)
+        return {
+            "success": True,
+            "api": "Bhoonidhi",
+            "category": "isro_earth_observation",
+            "answer": "Bhoonidhi has returned ISRO/NRSC Earth-observation satellite products matching the request."
+        }
+    except Exception as exc:
+        logger.warning(f"[BHOONIDHI] Query failed: {exc}")
+        return {
+            "success": False,
+            "api": "Bhoonidhi",
+            "category": "isro_earth_observation",
+            "answer": f"I could not access Bhoonidhi right now: {exc}"
+        }
+
+
 @app.get("/api/science/query")
 async def science_query(q: str, city: str="Barasat"):
-    """Simple voice router for ESP32. Returns concise text plus raw data."""
+    """Simple voice router for ESP32. Reduced payload size to prevent ESP32 OOM."""
     text = (q or "").strip().lower()
     if not text:
         raise HTTPException(status_code=400, detail="q is required")
@@ -455,7 +480,6 @@ async def science_query(q: str, city: str="Barasat"):
     if isro_result is not None:
         return isro_result
 
-    # Eclipse / astronomy calendar
     if any(k in text for k in ["solar eclipse", "lunar eclipse", "next eclipse", "upcoming eclipse", "eclipse date", "eclipse time", "eclipse"]):
         data = await nasa_eclipses(8)
         events = data.get("eclipses", [])
@@ -464,33 +488,31 @@ async def science_query(q: str, city: str="Barasat"):
             answer = f"The next listed eclipse is a {e.get('type')} on {e.get('date')} at about {e.get('greatest_utc')} UTC. {e.get('region','')}"
         else:
             answer = "I could not find a future eclipse in the current NASA calendar."
-        return {"success": True, "category": "eclipse", "api": "NASA", "answer": answer, "data": data}
+        return {"success": True, "category": "eclipse", "api": "NASA", "answer": answer}
 
     if any(k in text for k in ["current time", "local time", "what time", "clock time", "time in"]):
         data = await science_time(city)
-        return {"success": True, "category": "time", "api": "Open-Meteo", "answer": f"The current local time in {city} is {data['formatted']}.", "data": data}
+        return {"success": True, "category": "time", "api": "Open-Meteo", "answer": f"The current local time in {city} is {data['formatted']}."}
 
-    # Space / solar
     if any(k in text for k in ["solar flare", "solar activity", "cme", "coronal mass", "geomagnetic storm", "space weather"]):
         data = await nasa_solar(7)
         flares = data.get("solar_flares", []) if isinstance(data, dict) else []
         cmes = data.get("coronal_mass_ejections", []) if isinstance(data, dict) else []
         storms = data.get("geomagnetic_storms", []) if isinstance(data, dict) else []
         answer = f"In the last seven days, NASA DONKI reports {len(flares)} solar flares, {len(cmes)} coronal mass ejections, and {len(storms)} geomagnetic storm records."
-        return {"success": True, "category": "space_weather", "api": "NASA", "answer": answer, "data": data}
+        return {"success": True, "category": "space_weather", "api": "NASA", "answer": answer}
 
     if any(k in text for k in ["asteroid", "near earth object", "neo"]):
         data = await nasa_neo(3)
         count = sum(len(v) for v in data.get("near_earth_objects", {}).values()) if isinstance(data, dict) else 0
         answer = f"NASA's near Earth object feed contains {count} asteroid close-approach records for the next three days."
-        return {"success": True, "category": "asteroids", "api": "NASA", "answer": answer, "data": data}
+        return {"success": True, "category": "asteroids", "api": "NASA", "answer": answer}
 
     if any(k in text for k in ["exoplanet", "habitable planet", "habitable exoplanet"]):
         data = await nasa_exoplanets(True, 10)
         answer = f"NASA's Exoplanet Archive returned {len(data) if isinstance(data, list) else 0} candidate records matching the broad temperature, radius, and size filter. This is a screening filter, not proof of habitability or life."
-        return {"success": True, "category": "exoplanets", "api": "NASA", "answer": answer, "data": data}
+        return {"success": True, "category": "exoplanets", "api": "NASA", "answer": answer}
 
-    # Magnetic field
     if any(k in text for k in ["magnetic field", "geomagnetic", "magnetic strength", "magnetic declination", "magnetic inclination"]):
         loc = await geocode_place(city)
         data = await earth_magnetic(loc["latitude"], loc["longitude"], 0.0)
@@ -499,40 +521,35 @@ async def science_query(q: str, city: str="Barasat"):
             f"{data['total_intensity_nT']:.0f} nanotesla, declination {data['declination_deg']:.2f} degrees, "
             f"and inclination {data['inclination_deg']:.2f} degrees."
         )
-        return {"success": True, "category": "magnetic_field", "api": "WMM2025", "answer": answer, "data": data}
+        return {"success": True, "category": "magnetic_field", "api": "WMM2025", "answer": answer}
 
-    # Air / AQI
     if any(k in text for k in ["aqi", "air quality", "pollution", "pm2.5", "pm 2.5"]):
         data = await earth_air(city, 1)
         cur = data.get("air_quality", {}).get("current", {})
         answer = f"The current US AQI for {city} is {cur.get('us_aqi', 'unavailable')}, with PM2.5 at {cur.get('pm2_5', 'unavailable')} micrograms per cubic metre."
-        return {"success": True, "category": "air_quality", "api": "Open-Meteo", "answer": answer, "data": data}
+        return {"success": True, "category": "air_quality", "api": "Open-Meteo", "answer": answer}
 
-    # Weather / India city conditions
     if any(k in text for k in ["weather", "temperature", "forecast", "rain", "humidity", "wind"]):
         data = await earth_weather(city, 3)
         cur = data.get("weather", {}).get("current", {})
         answer = f"In {city}, the current temperature is {cur.get('temperature_2m', 'unavailable')} degrees Celsius, humidity is {cur.get('relative_humidity_2m', 'unavailable')} percent, and wind speed is {cur.get('wind_speed_10m', 'unavailable')} kilometres per hour."
-        return {"success": True, "category": "weather", "api": "Open-Meteo", "answer": answer, "data": data}
+        return {"success": True, "category": "weather", "api": "Open-Meteo", "answer": answer}
 
-    # Earthquake / disaster
     if any(k in text for k in ["earthquake", "earthquakes", "quake", "seismic"]):
         data = await earth_earthquakes(3.0, 7, True)
         features = data.get("features", []) if isinstance(data, dict) else []
         answer = f"USGS lists {len(features)} earthquakes of magnitude 3 or greater inside the approximate India bounding box during the last seven days."
-        return {"success": True, "category": "earthquakes", "api": "USGS", "answer": answer, "data": data}
+        return {"success": True, "category": "earthquakes", "api": "USGS", "answer": answer}
 
-    # Life / habitability
     if any(k in text for k in ["life chance", "life probability", "habitable place", "habitability", "where can life"]):
         data = await earth_habitability(city)
         answer = f"For {city}, the present-condition habitability heuristic is {data['score']} out of 100. This is not a probability that life exists; it is only a rough environmental screening score."
-        return {"success": True, "category": "habitability", "api": "Open-Meteo", "answer": answer, "data": data}
+        return {"success": True, "category": "habitability", "api": "Open-Meteo", "answer": answer}
 
-    # India combined fallback
     if "india" in text or "indian" in text:
         data = await india_snapshot(city)
         answer = f"I can provide India's live science snapshot for {city}, including weather, air quality, recent earthquakes, and the local WMM2025 magnetic field estimate."
-        return {"success": True, "category": "india", "api": "Open-Meteo + USGS + WMM2025", "answer": answer, "data": data}
+        return {"success": True, "category": "india", "api": "Open-Meteo + USGS + WMM2025", "answer": answer}
 
     return {
         "success": False,
@@ -545,8 +562,6 @@ async def science_query(q: str, city: str="Barasat"):
 # ==========================================
 # 🇮🇳 ISRO / NRSC — BHOONIDHI + VEDAS
 # ==========================================
-# Credentials and API keys are read ONLY from environment variables.
-# Nothing here is hard-coded so Render/.env can hold the secrets.
 BHOONIDHI_API_BASE = os.getenv(
     "BHOONIDHI_API_BASE",
     "https://bhoonidhi-api.nrsc.gov.in"
@@ -569,117 +584,45 @@ _bhoonidhi_auth_lock = asyncio.Lock()
 
 
 async def _bhoonidhi_token(force_refresh: bool=False):
-    """Get/reuse a Bhoonidhi JWT. Never login for every request."""
     global _bhoonidhi_access_token, _bhoonidhi_refresh_token, _bhoonidhi_token_expires_at
-
     import time
-
     async with _bhoonidhi_auth_lock:
-        if (
-            not force_refresh
-            and _bhoonidhi_access_token
-            and time.time() < (_bhoonidhi_token_expires_at - 60)
-        ):
+        if (not force_refresh and _bhoonidhi_access_token and time.time() < (_bhoonidhi_token_expires_at - 60)):
             return _bhoonidhi_access_token
-
         if not BHOONIDHI_USER_ID or not BHOONIDHI_PASSWORD:
-            raise HTTPException(
-                status_code=503,
-                detail="Bhoonidhi credentials are not configured in environment variables."
-            )
-
-        payload = {
-            "userId": BHOONIDHI_USER_ID,
-            "password": BHOONIDHI_PASSWORD,
-            "grant_type": "refresh_token" if _bhoonidhi_refresh_token else "password",
-        }
-        if _bhoonidhi_refresh_token:
-            payload["refresh_token"] = _bhoonidhi_refresh_token
-
+            raise HTTPException(status_code=503, detail="Bhoonidhi credentials are not configured.")
+        payload = {"userId": BHOONIDHI_USER_ID, "password": BHOONIDHI_PASSWORD, "grant_type": "refresh_token" if _bhoonidhi_refresh_token else "password"}
+        if _bhoonidhi_refresh_token: payload["refresh_token"] = _bhoonidhi_refresh_token
         async with httpx.AsyncClient(follow_redirects=True, timeout=25.0) as client:
-            response = await client.post(
-                f"{BHOONIDHI_API_BASE}/auth/token",
-                json=payload,
-            )
-
+            response = await client.post(f"{BHOONIDHI_API_BASE}/auth/token", json=payload)
         if response.status_code != 200 and _bhoonidhi_refresh_token:
-            # Refresh token may have expired; fall back to username/password login.
-            payload = {
-                "userId": BHOONIDHI_USER_ID,
-                "password": BHOONIDHI_PASSWORD,
-                "grant_type": "password",
-            }
+            payload = {"userId": BHOONIDHI_USER_ID, "password": BHOONIDHI_PASSWORD, "grant_type": "password"}
             async with httpx.AsyncClient(follow_redirects=True, timeout=25.0) as client:
-                response = await client.post(
-                    f"{BHOONIDHI_API_BASE}/auth/token",
-                    json=payload,
-                )
-
-        if response.status_code != 200:
-            detail = response.text[:1000]
-            raise HTTPException(
-                status_code=response.status_code,
-                detail=f"Bhoonidhi authentication failed: {detail}"
-            )
-
+                response = await client.post(f"{BHOONIDHI_API_BASE}/auth/token", json=payload)
+        if response.status_code != 200: raise HTTPException(status_code=response.status_code, detail=f"Bhoonidhi authentication failed: {response.text[:1000]}")
         data = response.json()
         _bhoonidhi_access_token = str(data.get("access_token") or "").strip()
         _bhoonidhi_refresh_token = str(data.get("refresh_token") or _bhoonidhi_refresh_token or "").strip()
-
-        expires_in = int(data.get("expires_in") or 1200)
-        _bhoonidhi_token_expires_at = time.time() + max(60, expires_in)
-
-        if not _bhoonidhi_access_token:
-            raise HTTPException(status_code=502, detail="Bhoonidhi returned no access token.")
-
+        _bhoonidhi_token_expires_at = time.time() + max(60, int(data.get("expires_in") or 1200))
+        if not _bhoonidhi_access_token: raise HTTPException(status_code=502, detail="Bhoonidhi returned no access token.")
         return _bhoonidhi_access_token
 
 
-async def bhoonidhi_request(
-    method: str,
-    path: str,
-    *,
-    params=None,
-    json_body=None,
-    timeout: float=30.0,
-):
-    """Authenticated Bhoonidhi request with one automatic 401 re-login."""
+async def bhoonidhi_request(method: str, path: str, *, params=None, json_body=None, timeout: float=30.0):
     token = await _bhoonidhi_token()
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/json",
-    }
-
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
     async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
-        response = await client.request(
-            method,
-            f"{BHOONIDHI_API_BASE}{path}",
-            params=params,
-            json=json_body,
-            headers=headers,
-        )
-
+        response = await client.request(method, f"{BHOONIDHI_API_BASE}{path}", params=params, json=json_body, headers=headers)
         if response.status_code == 401:
             token = await _bhoonidhi_token(force_refresh=True)
             headers["Authorization"] = f"Bearer {token}"
-            response = await client.request(
-                method,
-                f"{BHOONIDHI_API_BASE}{path}",
-                params=params,
-                json=json_body,
-                headers=headers,
-            )
-
+            response = await client.request(method, f"{BHOONIDHI_API_BASE}{path}", params=params, json=json_body, headers=headers)
     if response.status_code >= 400:
-        try:
-            detail = response.json()
-        except Exception:
-            detail = response.text[:1500]
+        try: detail = response.json()
+        except Exception: detail = response.text[:1500]
         raise HTTPException(status_code=response.status_code, detail=detail)
-
     content_type = response.headers.get("content-type", "")
-    if "application/json" in content_type:
-        return response.json()
+    if "application/json" in content_type: return response.json()
     return response.content
 
 
@@ -688,15 +631,8 @@ async def isro_status():
     return {
         "success": True,
         "api": "ISRO",
-        "bhoonidhi": {
-            "configured": bool(BHOONIDHI_USER_ID and BHOONIDHI_PASSWORD),
-            "base_url": BHOONIDHI_API_BASE,
-            "token_cached": bool(_bhoonidhi_access_token),
-        },
-        "vedas": {
-            "configured": bool(VEDAS_API_KEY),
-            "wms_url": VEDAS_WMS_URL,
-        },
+        "bhoonidhi": {"configured": bool(BHOONIDHI_USER_ID and BHOONIDHI_PASSWORD), "base_url": BHOONIDHI_API_BASE, "token_cached": bool(_bhoonidhi_access_token)},
+        "vedas": {"configured": bool(VEDAS_API_KEY), "wms_url": VEDAS_WMS_URL},
     }
 
 
@@ -708,347 +644,83 @@ async def bhoonidhi_collections():
 
 @app.get("/api/science/isro/bhoonidhi/collection/{collection_id}")
 async def bhoonidhi_collection(collection_id: str):
-    if not collection_id.strip():
-        raise HTTPException(status_code=400, detail="collection_id is required")
-    data = await bhoonidhi_request(
-        "GET", f"/data/collections/{urllib.parse.quote(collection_id.strip(), safe='')}"
-    )
+    data = await bhoonidhi_request("GET", f"/data/collections/{urllib.parse.quote(collection_id.strip(), safe='')}")
     return {"success": True, "api": "Bhoonidhi", "data": data}
 
 
 @app.get("/api/science/isro/bhoonidhi/items/{collection_id}")
 async def bhoonidhi_items(collection_id: str, limit: int=10):
-    limit = max(1, min(limit, 100))
-    data = await bhoonidhi_request(
-        "GET",
-        f"/data/collections/{urllib.parse.quote(collection_id.strip(), safe='')}/items",
-        params={"limit": limit},
-    )
+    data = await bhoonidhi_request("GET", f"/data/collections/{urllib.parse.quote(collection_id.strip(), safe='')}/items", params={"limit": max(1, min(limit, 100))})
     return {"success": True, "api": "Bhoonidhi", "data": data}
 
 
 @app.get("/api/science/isro/bhoonidhi/item/{collection_id}/{item_id}")
 async def bhoonidhi_item(collection_id: str, item_id: str):
-    if not collection_id.strip() or not item_id.strip():
-        raise HTTPException(status_code=400, detail="collection_id and item_id are required")
-    data = await bhoonidhi_request(
-        "GET",
-        f"/data/collections/{urllib.parse.quote(collection_id.strip(), safe='')}/items/{urllib.parse.quote(item_id.strip(), safe='')}",
-    )
+    data = await bhoonidhi_request("GET", f"/data/collections/{urllib.parse.quote(collection_id.strip(), safe='')}/items/{urllib.parse.quote(item_id.strip(), safe='')}")
     return {"success": True, "api": "Bhoonidhi", "data": data}
 
 
 @app.get("/api/science/isro/bhoonidhi/search")
-async def bhoonidhi_search(
-    collection: str | None=None,
-    bbox: str | None=None,
-    datetime_range: str | None=None,
-    limit: int=10,
-):
-    """STAC search wrapper for ISRO/NRSC Earth-observation products."""
-    limit = max(1, min(limit, 100))
-    params = {"limit": limit}
-
-    if collection:
-        params["collections"] = collection
-    if datetime_range:
-        params["datetime"] = datetime_range
-    if bbox:
-        params["bbox"] = bbox
-
-    data = await bhoonidhi_request(
-        "GET", "/data/search", params=params, timeout=40.0
-    )
-    return {
-        "success": True,
-        "api": "Bhoonidhi",
-        "category": "isro_earth_observation",
-        "data": data,
-    }
+async def bhoonidhi_search(collection: str | None=None, bbox: str | None=None, datetime_range: str | None=None, limit: int=10):
+    params = {"limit": max(1, min(limit, 100))}
+    if collection: params["collections"] = collection
+    if datetime_range: params["datetime"] = datetime_range
+    if bbox: params["bbox"] = bbox
+    data = await bhoonidhi_request("GET", "/data/search", params=params, timeout=40.0)
+    return {"success": True, "api": "Bhoonidhi", "category": "isro_earth_observation", "data": data}
 
 
 @app.get("/api/science/isro/bhoonidhi/download")
 async def bhoonidhi_download(item_id: str, collection: str):
-    """Download an online Bhoonidhi product through the authenticated API."""
-    if not item_id.strip() or not collection.strip():
-        raise HTTPException(status_code=400, detail="item_id and collection are required")
-    content = await bhoonidhi_request(
-        "GET",
-        "/download",
-        params={"id": item_id.strip(), "collection": collection.strip()},
-        timeout=120.0,
-    )
-    if isinstance(content, dict):
-        return {"success": True, "api": "Bhoonidhi", "data": content}
-    return Response(
-        content=content,
-        media_type="application/octet-stream",
-        headers={"Content-Disposition": f'attachment; filename="{item_id.strip()}.dat"'},
-    )
+    content = await bhoonidhi_request("GET", "/download", params={"id": item_id.strip(), "collection": collection.strip()}, timeout=120.0)
+    if isinstance(content, dict): return {"success": True, "api": "Bhoonidhi", "data": content}
+    return Response(content=content, media_type="application/octet-stream", headers={"Content-Disposition": f'attachment; filename="{item_id.strip()}.dat"'})
 
 
 @app.get("/api/science/isro/vedas/wms-url")
-async def vedas_wms_url(
-    bbox: str,
-    service_name: str="sentinel2_NDVI_RGB",
-    dataset_id: str="T3S1P1",
-    from_time: str="",
-    to_time: str="",
-):
-    """Build a VEDAS WMS URL without exposing the VEDAS key to the ESP32."""
-    if not VEDAS_API_KEY:
-        raise HTTPException(status_code=503, detail="VEDAS_API_KEY is not configured")
-    if not bbox.strip():
-        raise HTTPException(status_code=400, detail="bbox is required")
-
-    # VEDAS publishes WMS samples through ridam_server3.  Keep the full key
-    # server-side; callers receive a backend URL instead of the raw credential.
-    args = [
-        f"r_merge_method:max",
-        f"g_merge_method:max",
-        f"b_merge_method:max",
-        f"r_dataset_id:{dataset_id}",
-        f"g_dataset_id:{dataset_id}",
-        f"b_dataset_id:{dataset_id}",
-    ]
-    if from_time:
-        args.extend([f"r_from_time:{from_time}", f"g_from_time:{from_time}", f"b_from_time:{from_time}"])
-    if to_time:
-        args.extend([f"r_to_time:{to_time}", f"g_to_time:{to_time}", f"b_to_time:{to_time}"])
-
-    params = {
-        "SERVICE": "WMS",
-        "VERSION": "1.3.0",
-        "REQUEST": "GetMap",
-        "FORMAT": "image/png",
-        "TRANSPARENT": "true",
-        "name": service_name,
-        "layers": "T0S0M1",
-        "PROJECTION": "EPSG:4326",
-        "ARGS": ";".join(args),
-        "STYLES": "",
-        "WIDTH": "512",
-        "HEIGHT": "512",
-        "CRS": "EPSG:4326",
-        "BBOX": bbox,
-        "X-API-KEY": VEDAS_API_KEY,
-    }
-    proxy_params = {
-        "bbox": bbox,
-        "service_name": service_name,
-        "dataset_id": dataset_id,
-    }
-    if from_time:
-        proxy_params["from_time"] = from_time
-    if to_time:
-        proxy_params["to_time"] = to_time
-
-    return {
-        "success": True,
-        "api": "VEDAS",
-        "category": "earth_observation",
-        "service": service_name,
-        "proxy_path": "/api/science/isro/vedas/wms?" + urllib.parse.urlencode(proxy_params),
-        "note": "VEDAS authentication stays server-side; the raw VEDAS API key is never returned to the ESP32/client.",
-    }
+async def vedas_wms_url(bbox: str, service_name: str="sentinel2_NDVI_RGB", dataset_id: str="T3S1P1", from_time: str="", to_time: str=""):
+    if not VEDAS_API_KEY: raise HTTPException(status_code=503, detail="VEDAS_API_KEY is not configured")
+    args = [f"r_merge_method:max", f"g_merge_method:max", f"b_merge_method:max", f"r_dataset_id:{dataset_id}", f"g_dataset_id:{dataset_id}", f"b_dataset_id:{dataset_id}"]
+    if from_time: args.extend([f"r_from_time:{from_time}", f"g_from_time:{from_time}", f"b_from_time:{from_time}"])
+    if to_time: args.extend([f"r_to_time:{to_time}", f"g_to_time:{to_time}", f"b_to_time:{to_time}"])
+    proxy_params = {"bbox": bbox, "service_name": service_name, "dataset_id": dataset_id}
+    if from_time: proxy_params["from_time"] = from_time
+    if to_time: proxy_params["to_time"] = to_time
+    return {"success": True, "api": "VEDAS", "category": "earth_observation", "service": service_name, "proxy_path": "/api/science/isro/vedas/wms?" + urllib.parse.urlencode(proxy_params), "note": "VEDAS authentication stays server-side; the raw VEDAS API key is never returned to the ESP32/client."}
 
 
 @app.get("/api/science/isro/vedas/wms")
-async def vedas_wms(
-    bbox: str,
-    service_name: str="sentinel2_NDVI_RGB",
-    dataset_id: str="T3S1P1",
-    from_time: str="",
-    to_time: str="",
-):
-    """Proxy a VEDAS WMS image so the API key never reaches the ESP32."""
-    if not VEDAS_API_KEY:
-        raise HTTPException(status_code=503, detail="VEDAS_API_KEY is not configured")
-    if not bbox.strip():
-        raise HTTPException(status_code=400, detail="bbox is required")
-
-    args = [
-        "r_merge_method:max",
-        "g_merge_method:max",
-        "b_merge_method:max",
-        f"r_dataset_id:{dataset_id}",
-        f"g_dataset_id:{dataset_id}",
-        f"b_dataset_id:{dataset_id}",
-    ]
-    if from_time:
-        args.extend([f"r_from_time:{from_time}", f"g_from_time:{from_time}", f"b_from_time:{from_time}"])
-    if to_time:
-        args.extend([f"r_to_time:{to_time}", f"g_to_time:{to_time}", f"b_to_time:{to_time}"])
-
-    params = {
-        "SERVICE": "WMS",
-        "VERSION": "1.3.0",
-        "REQUEST": "GetMap",
-        "FORMAT": "image/png",
-        "TRANSPARENT": "true",
-        "name": service_name,
-        "layers": "T0S0M1",
-        "PROJECTION": "EPSG:4326",
-        "ARGS": ";".join(args),
-        "STYLES": "",
-        "WIDTH": "512",
-        "HEIGHT": "512",
-        "CRS": "EPSG:4326",
-        "BBOX": bbox,
-        "X-API-KEY": VEDAS_API_KEY,
-    }
-    headers = {
-        "Referer": "https://vedas.sac.gov.in",
-        "Origin": "https://vedas.sac.gov.in",
-        "Accept": "image/png,image/*;q=0.8,*/*;q=0.5",
-        "User-Agent": "SuperAlexa/1.0",
-    }
+async def vedas_wms(bbox: str, service_name: str="sentinel2_NDVI_RGB", dataset_id: str="T3S1P1", from_time: str="", to_time: str=""):
+    if not VEDAS_API_KEY: raise HTTPException(status_code=503, detail="VEDAS_API_KEY is not configured")
+    args = ["r_merge_method:max", "g_merge_method:max", "b_merge_method:max", f"r_dataset_id:{dataset_id}", f"g_dataset_id:{dataset_id}", f"b_dataset_id:{dataset_id}"]
+    if from_time: args.extend([f"r_from_time:{from_time}", f"g_from_time:{from_time}", f"b_from_time:{from_time}"])
+    if to_time: args.extend([f"r_to_time:{to_time}", f"g_to_time:{to_time}", f"b_to_time:{to_time}"])
+    params = {"SERVICE": "WMS", "VERSION": "1.3.0", "REQUEST": "GetMap", "FORMAT": "image/png", "TRANSPARENT": "true", "name": service_name, "layers": "T0S0M1", "PROJECTION": "EPSG:4326", "ARGS": ";".join(args), "STYLES": "", "WIDTH": "512", "HEIGHT": "512", "CRS": "EPSG:4326", "BBOX": bbox, "X-API-KEY": VEDAS_API_KEY}
+    headers = {"Referer": "https://vedas.sac.gov.in", "Origin": "https://vedas.sac.gov.in", "Accept": "image/png,image/*;q=0.8,*/*;q=0.5", "User-Agent": "SuperAlexa/1.0"}
     async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
         response = await client.get(VEDAS_WMS_URL, params=params, headers=headers)
-    if response.status_code >= 400:
-        raise HTTPException(status_code=response.status_code, detail=response.text[:1000])
-    return Response(
-        content=response.content,
-        media_type=response.headers.get("content-type", "image/png"),
-        headers={"X-API-Source": "VEDAS"},
-    )
+    if response.status_code >= 400: raise HTTPException(status_code=response.status_code, detail=response.text[:1000])
+    return Response(content=response.content, media_type=response.headers.get("content-type", "image/png"), headers={"X-API-Source": "VEDAS"})
 
 
 # ==========================================
-# 🌍 SCIENCE ROUTER — ISRO SOURCE SELECTION
-# ==========================================
-async def science_query_with_isro(q: str, city: str="Barasat"):
-    """Route ISRO/EO requests before the legacy science router."""
-    text = (q or "").strip().lower()
-
-    isro_terms = [
-        "isro", "bhoonidhi", "vedas", "nisar", "earth observation",
-        "satellite image", "satellite imagery", "remote sensing",
-        "ndvi", "vegetation index", "sentinel satellite", "cartosat",
-        "oceansat", "resourcesat", "eos-04", "eos 04", "indian satellite",
-    ]
-    if not any(term in text for term in isro_terms):
-        return None
-
-    # VEDAS is best suited to image/vegetation/NDVI-style geospatial requests.
-    if any(term in text for term in ["vedas", "ndvi", "vegetation", "satellite image", "satellite imagery"]):
-        try:
-            loc = await geocode_place(city)
-            delta = 0.25
-            bbox = f"{loc['longitude']-delta},{loc['latitude']-delta},{loc['longitude']+delta},{loc['latitude']+delta}"
-            data = await vedas_wms_url(
-                bbox=bbox,
-                service_name="sentinel2_NDVI_RGB",
-                dataset_id="T3S1P1",
-            )
-            return {
-                "success": True,
-                "api": "VEDAS",
-                "category": "earth_observation",
-                "answer": f"VEDAS Earth-observation imagery is available for {city}. I can use its Sentinel-2 NDVI imagery service for this area.",
-                "data": data,
-            }
-        except Exception as exc:
-            logger.warning(f"[VEDAS] Query failed: {exc}")
-            # Continue to Bhoonidhi as a fallback.
-
-    collection = None
-    if "nisar" in text:
-        collection = "NISAR_SSAR_RSLC"
-    elif "sentinel" in text:
-        collection = "Sentinel-1A_SAR-IW_GRD"
-
-    try:
-        data = await bhoonidhi_search(collection=collection, limit=5)
-        return {
-            "success": True,
-            "api": "Bhoonidhi",
-            "category": "isro_earth_observation",
-            "answer": "Bhoonidhi has returned ISRO/NRSC Earth-observation satellite products matching the request.",
-            "data": data,
-        }
-    except Exception as exc:
-        logger.warning(f"[BHOONIDHI] Query failed: {exc}")
-        return {
-            "success": False,
-            "api": "Bhoonidhi",
-            "category": "isro_earth_observation",
-            "answer": f"I could not access Bhoonidhi right now: {exc}",
-            "data": {},
-        }
-
-
-# ==========================================
-# 🎵 MUSIC STREAMING API (WITH ULTIMATE BOT BYPASS)
+# 🎵 MUSIC STREAMING API
 # ==========================================
 @app.get("/play_music")
 async def play_music(song: str="random"):
-    """
-    Render acts as the public music API.
-    Actual YouTube extraction is done on the Azure VM,
-    where yt-dlp + Deno + cookies are configured.
-    """
-
     try:
-        # Preserve the existing ESP32/API contract:
-        # /play_music?song=...
         azure_url = f"{AZURE_MUSIC_SERVER_URL}/play_music"
-
-        logger.info(f"[MUSIC] Forwarding to Azure: {song}")
-
-        async with httpx.AsyncClient(
-            follow_redirects=True,
-            timeout=70.0
-        ) as client:
-
-            response = await client.get(
-                azure_url,
-                params={"song": song}
-            )
-
-        # Azure returned an HTTP error
+        async with httpx.AsyncClient(follow_redirects=True, timeout=70.0) as client:
+            response = await client.get(azure_url, params={"song": song})
         if response.status_code != 200:
-            try:
-                detail = response.json()
-            except Exception:
-                detail = response.text
-
-            logger.error(
-                f"[MUSIC] Azure returned {response.status_code}: {detail}"
-            )
-
-            raise HTTPException(
-                status_code=response.status_code,
-                detail=detail
-            )
-
+            try: detail = response.json()
+            except Exception: detail = response.text
+            raise HTTPException(status_code=response.status_code, detail=detail)
         data = response.json()
-
-        if not data.get("success"):
-            raise HTTPException(
-                status_code=503,
-                detail=data
-            )
-
-        # Return the same shape the ESP32 can consume.
-        return {
-            "success": True,
-            "audio_url": data.get("audio_url"),
-            "title": data.get("title", "Unknown"),
-            "video_id": data.get("video_id"),
-            "mime_type": data.get("mime_type", "audio/mp4"),
-            "extension": data.get("extension", "m4a")
-        }
-
-    except HTTPException:
-        raise
-
-    except Exception as e:
-        logger.exception(f"[MUSIC] Azure proxy error: {e}")
-        raise HTTPException(
-            status_code=503,
-            detail=f"Azure music server unavailable: {str(e)}"
-        )
+        if not data.get("success"): raise HTTPException(status_code=503, detail=data)
+        return {"success": True, "audio_url": data.get("audio_url"), "title": data.get("title", "Unknown"), "video_id": data.get("video_id"), "mime_type": data.get("mime_type", "audio/mp4"), "extension": data.get("extension", "m4a")}
+    except HTTPException: raise
+    except Exception as e: raise HTTPException(status_code=503, detail=f"Azure music server unavailable: {str(e)}")
 
 
 # ==========================================
@@ -1056,169 +728,64 @@ async def play_music(song: str="random"):
 # ==========================================
 @app.get("/api/check_remote_command")
 async def check_remote_command():
-    """
-    ESP32 polls this endpoint.
-    Play commands intentionally contain both video_id and song/title so the
-    firmware can use the human song title for the Azure yt-dlp search while
-    retaining the YouTube video ID for queue tracking.
-    """
     global current_remote_song, remote_queue, remote_queue_index
     global remote_playing_video_id, device_mode, pending_mode_announcement
 
     if pending_mode_announcement:
         announcement = pending_mode_announcement
         pending_mode_announcement = None
-        return {
-            "command": "mode_changed",
-            "mode": device_mode,
-            "mode_changed": True,
-            "tts_text": announcement,
-        }
+        return {"command": "mode_changed", "mode": device_mode, "mode_changed": True, "tts_text": announcement}
 
     if current_remote_song:
         command = current_remote_song
         current_remote_song = None
-
         if command.startswith("__CMD__:"):
-            return {
-                "command": command.split(":", 1)[1],
-                "mode": device_mode,
-                "queue_remaining": max(
-                    0, len(remote_queue) - max(remote_queue_index, 0) - 1
-                ),
-            }
-
+            return {"command": command.split(":", 1)[1], "mode": device_mode, "queue_remaining": max(0, len(remote_queue) - max(remote_queue_index, 0) - 1)}
         remote_playing_video_id = command
-        return {
-            "command": "play",
-            "video_id": command,
-            "song": command,
-            "title": command,
-            "artist": "Unknown",
-            "thumbnail": "",
-            "mode": device_mode,
-            "queue_remaining": max(
-                0, len(remote_queue) - max(remote_queue_index, 0) - 1
-            ),
-        }
+        return {"command": "play", "video_id": command, "song": command, "title": command, "artist": "Unknown", "thumbnail": "", "mode": device_mode, "queue_remaining": max(0, len(remote_queue) - max(remote_queue_index, 0) - 1)}
 
-    if (
-        remote_queue
-        and remote_queue_index < len(remote_queue) - 1
-        and not remote_playing_video_id
-        and device_mode == "song"
-    ):
+    if (remote_queue and remote_queue_index < len(remote_queue) - 1 and not remote_playing_video_id and device_mode == "song"):
         remote_queue_index += 1
         song = remote_queue[remote_queue_index]
         remote_playing_video_id = str(song.get("video_id") or "").strip()
+        return {"command": "play", "video_id": remote_playing_video_id, "song": song.get("title", "Unknown"), "title": song.get("title", "Unknown"), "artist": song.get("artist", "Unknown"), "thumbnail": song.get("thumbnail", ""), "mode": device_mode, "queue_index": remote_queue_index, "queue_length": len(remote_queue), "queue_remaining": len(remote_queue) - remote_queue_index - 1}
 
-        return {
-            "command": "play",
-            "video_id": remote_playing_video_id,
-            "song": song.get("title", "Unknown"),
-            "title": song.get("title", "Unknown"),
-            "artist": song.get("artist", "Unknown"),
-            "thumbnail": song.get("thumbnail", ""),
-            "mode": device_mode,
-            "queue_index": remote_queue_index,
-            "queue_length": len(remote_queue),
-            "queue_remaining": len(remote_queue) - remote_queue_index - 1,
-        }
-
-    return {
-        "command": "none",
-        "mode": device_mode,
-        "queue_index": remote_queue_index,
-        "queue_length": len(remote_queue),
-        "queue_remaining": max(
-            0, len(remote_queue) - remote_queue_index - 1
-        ),
-    }
+    return {"command": "none", "mode": device_mode, "queue_index": remote_queue_index, "queue_length": len(remote_queue), "queue_remaining": max(0, len(remote_queue) - remote_queue_index - 1)}
 
 
 @app.post("/api/remote_play")
 async def remote_play(request: Request):
-    """
-    Backward-compatible single-song play.
-    """
     global remote_queue, remote_queue_index, remote_playing_video_id
     data = await request.json()
     video_id = str(data.get("video_id", "")).strip()
-
-    if not video_id:
-        raise HTTPException(status_code=400, detail="Missing video_id")
-    if device_mode != "song":
-        raise HTTPException(status_code=409, detail="Remote music requires Song Mode")
-
-    remote_queue = [{
-        "video_id": video_id,
-        "title": data.get("title", "Unknown"),
-        "artist": data.get("artist", "Unknown"),
-        "thumbnail": data.get("thumbnail", ""),
-    }]
+    if not video_id: raise HTTPException(status_code=400, detail="Missing video_id")
+    if device_mode != "song": raise HTTPException(status_code=409, detail="Remote music requires Song Mode")
+    remote_queue = [{"video_id": video_id, "title": data.get("title", "Unknown"), "artist": data.get("artist", "Unknown"), "thumbnail": data.get("thumbnail", "")}]
     remote_queue_index = -1
     remote_playing_video_id = None
-
-    return {
-        "success": True,
-        "message": "Song queued",
-        "queue_length": 1,
-        "mode": device_mode,
-    }
+    return {"success": True, "message": "Song queued", "queue_length": 1, "mode": device_mode}
 
 
 @app.post("/api/remote_queue")
 async def remote_queue_api(request: Request):
-    """
-    Queue a complete list of songs for ESP32 sequential playback.
-    The browser sends the whole visible/search queue when a song is selected.
-    """
     global remote_queue, remote_queue_index, remote_playing_video_id
-
     data = await request.json()
     songs = data.get("songs", [])
-
-    if device_mode != "song":
-        raise HTTPException(status_code=409, detail="Remote music requires Song Mode")
-    if not isinstance(songs, list) or not songs:
-        raise HTTPException(status_code=400, detail="songs must be a non-empty list")
-
-    cleaned = []
-    seen = set()
-
+    if device_mode != "song": raise HTTPException(status_code=409, detail="Remote music requires Song Mode")
+    if not isinstance(songs, list) or not songs: raise HTTPException(status_code=400, detail="songs must be a non-empty list")
+    cleaned, seen = [], set()
     for item in songs:
-        if not isinstance(item, dict):
-            continue
-
+        if not isinstance(item, dict): continue
         video_id = str(item.get("video_id", "")).strip()
-        if not video_id or video_id in seen:
-            continue
-
+        if not video_id or video_id in seen: continue
         seen.add(video_id)
-        cleaned.append({
-            "video_id": video_id,
-            "title": str(item.get("title", "Unknown")),
-            "artist": str(item.get("artist", "Unknown")),
-            "thumbnail": str(item.get("thumbnail", "")),
-        })
-
-    if not cleaned:
-        raise HTTPException(status_code=400, detail="No valid songs supplied")
-
-    start_index = int(data.get("start_index", 0))
-    start_index = max(0, min(start_index, len(cleaned) - 1))
-
+        cleaned.append({"video_id": video_id, "title": str(item.get("title", "Unknown")), "artist": str(item.get("artist", "Unknown")), "thumbnail": str(item.get("thumbnail", ""))})
+    if not cleaned: raise HTTPException(status_code=400, detail="No valid songs supplied")
+    start_index = max(0, min(int(data.get("start_index", 0)), len(cleaned) - 1))
     remote_queue = cleaned
     remote_queue_index = start_index - 1
     remote_playing_video_id = None
-
-    return {
-        "success": True,
-        "message": "Queue loaded",
-        "queue_length": len(remote_queue),
-        "start_index": start_index,
-        "mode": device_mode,
-    }
+    return {"success": True, "message": "Queue loaded", "queue_length": len(remote_queue), "start_index": start_index, "mode": device_mode}
 
 
 @app.post("/api/remote_control")
@@ -1227,109 +794,39 @@ async def remote_control(request: Request):
     data = await request.json()
     command = str(data.get("command", "")).lower().strip()
     video_id = data.get("video_id")
-
     if command == "play" and video_id:
-        if device_mode != "song":
-            raise HTTPException(status_code=409, detail="Remote music requires Song Mode")
-        # Single-song/backward-compatible command.
+        if device_mode != "song": raise HTTPException(status_code=409, detail="Remote music requires Song Mode")
         current_remote_song = str(video_id)
         remote_playing_video_id = None
         return {"success": True, "message": "Play queued", "mode": device_mode}
-
     if command in ("toggle", "pause", "resume", "stop", "next", "previous"):
         current_remote_song = "__CMD__:" + command
-
-        if command == "stop":
-            remote_playing_video_id = None
-
-        return {
-            "success": True,
-            "message": f"{command} queued",
-            "mode": device_mode,
-        }
-
+        if command == "stop": remote_playing_video_id = None
+        return {"success": True, "message": f"{command} queued", "mode": device_mode}
     raise HTTPException(status_code=400, detail="Invalid remote command")
 
 
 @app.post("/api/remote_playback_finished")
 async def remote_playback_finished(request: Request):
-    """
-    ESP32 calls this when the current audio really finishes.
-    Empty request bodies are accepted for backward compatibility. If another
-    queue item exists, the next play command is returned immediately.
-    """
     global remote_playing_video_id, remote_queue, remote_queue_index
-
-    try:
-        data = await request.json()
-    except Exception:
-        data = {}
-
+    try: data = await request.json()
+    except Exception: data = {}
     finished_video_id = str(data.get("video_id", "") or "").strip()
-
-    if (
-        remote_playing_video_id
-        and finished_video_id
-        and finished_video_id != remote_playing_video_id
-    ):
-        return {
-            "command": "none",
-            "success": True,
-            "ignored": True,
-            "reason": "stale_video_id",
-            "next_available": False,
-            "mode": device_mode,
-        }
-
+    if (remote_playing_video_id and finished_video_id and finished_video_id != remote_playing_video_id):
+        return {"command": "none", "success": True, "ignored": True, "reason": "stale_video_id", "next_available": False, "mode": device_mode}
     remote_playing_video_id = None
-
-    has_next = (
-        bool(remote_queue)
-        and remote_queue_index < len(remote_queue) - 1
-        and device_mode == "song"
-    )
-
+    has_next = (bool(remote_queue) and remote_queue_index < len(remote_queue) - 1 and device_mode == "song")
     if has_next:
         remote_queue_index += 1
         song = remote_queue[remote_queue_index]
         remote_playing_video_id = str(song.get("video_id") or "").strip()
-
-        return {
-            "command": "play",
-            "success": True,
-            "video_id": remote_playing_video_id,
-            "song": song.get("title", "Unknown"),
-            "title": song.get("title", "Unknown"),
-            "artist": song.get("artist", "Unknown"),
-            "thumbnail": song.get("thumbnail", ""),
-            "mode": device_mode,
-            "queue_index": remote_queue_index,
-            "queue_length": len(remote_queue),
-            "queue_remaining": len(remote_queue) - remote_queue_index - 1,
-            "next_available": True,
-        }
-
-    return {
-        "command": "none",
-        "success": True,
-        "next_available": False,
-        "next_index": None,
-        "queue_remaining": 0,
-        "mode": device_mode,
-    }
+        return {"command": "play", "success": True, "video_id": remote_playing_video_id, "song": song.get("title", "Unknown"), "title": song.get("title", "Unknown"), "artist": song.get("artist", "Unknown"), "thumbnail": song.get("thumbnail", ""), "mode": device_mode, "queue_index": remote_queue_index, "queue_length": len(remote_queue), "queue_remaining": len(remote_queue) - remote_queue_index - 1, "next_available": True}
+    return {"command": "none", "success": True, "next_available": False, "next_index": None, "queue_remaining": 0, "mode": device_mode}
 
 
 @app.get("/api/device_mode")
 async def get_device_mode():
-    return {
-        "success": True,
-        "mode": device_mode,
-        "label": "Song Mode" if device_mode == "song" else "Alexa Mode",
-        "default_city": DEFAULT_CITY,
-        "default_pin": DEFAULT_PIN,
-        "music_remote_only": True,
-        "remote_queue": True,
-    }
+    return {"success": True, "mode": device_mode, "label": "Song Mode" if device_mode == "song" else "Alexa Mode", "default_city": DEFAULT_CITY, "default_pin": DEFAULT_PIN, "music_remote_only": True, "remote_queue": True}
 
 
 @app.post("/api/device_mode")
@@ -1337,32 +834,16 @@ async def set_device_mode(request: Request):
     global device_mode, pending_mode_announcement
     data = await request.json()
     mode = str(data.get("mode", "")).lower().strip()
-
-    if mode not in ("alexa", "song"):
-        raise HTTPException(status_code=400, detail="mode must be 'alexa' or 'song'")
-
+    if mode not in ("alexa", "song"): raise HTTPException(status_code=400, detail="mode must be 'alexa' or 'song'")
     previous_mode = device_mode
     device_mode = mode
     if previous_mode != mode:
-        pending_mode_announcement = (
-            "Song mode enabled. Music is controlled from the remote."
-            if mode == "song"
-            else "Alexa mode enabled. Voice assistant mode is active."
-        )
-
-    # Switching back to Alexa mode should stop queued remote playback.
+        pending_mode_announcement = ("Song mode enabled. Music is controlled from the remote." if mode == "song" else "Alexa mode enabled. Voice assistant mode is active.")
     if mode == "alexa":
         global current_remote_song, remote_playing_video_id
         current_remote_song = "__CMD__:stop"
         remote_playing_video_id = None
-
-    return {
-        "success": True,
-        "mode": device_mode,
-        "label": "Song Mode" if device_mode == "song" else "Alexa Mode",
-        "mode_changed": previous_mode != mode,
-        "tts_text": pending_mode_announcement,
-    }
+    return {"success": True, "mode": device_mode, "label": "Song Mode" if device_mode == "song" else "Alexa Mode", "mode_changed": previous_mode != mode, "tts_text": pending_mode_announcement}
 
 
 @app.get("/api/search_remote")
@@ -1375,16 +856,10 @@ async def search_remote(q: str):
         for item in response.get("items", []):
             try:
                 import html
-                formatted_songs.append({
-                    "video_id": item["id"]["videoId"],
-                    "title": html.unescape(item["snippet"]["title"]),
-                    "artist": item["snippet"]["channelTitle"],
-                    "thumbnail": item["snippet"]["thumbnails"].get("medium", {}).get("url", "")
-                })
+                formatted_songs.append({"video_id": item["id"]["videoId"], "title": html.unescape(item["snippet"]["title"]), "artist": item["snippet"]["channelTitle"], "thumbnail": item["snippet"]["thumbnails"].get("medium", {}).get("url", "")})
             except: continue
         return {"success": True, "songs": formatted_songs}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as e: raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/api/home_data")
@@ -1398,17 +873,10 @@ async def get_home_data():
             formatted_songs = []
             for item in section.get('contents', []):
                 if not isinstance(item, dict) or not item.get('videoId'): continue
-                formatted_songs.append({
-                    "video_id": item.get('videoId'),
-                    "title": item.get('title', 'Unknown'),
-                    "artist": item.get('artists', [{'name':'Unknown'}])[0].get('name', 'Unknown'),
-                    "thumbnail": item.get('thumbnails', [{'url':''}])[-1].get('url', '')
-                })
-            if formatted_songs:
-                formatted_sections.append({"section_title": section.get('title', 'Recommended'), "songs": formatted_songs})
+                formatted_songs.append({"video_id": item.get('videoId'), "title": item.get('title', 'Unknown'), "artist": item.get('artists', [{'name':'Unknown'}])[0].get('name', 'Unknown'), "thumbnail": item.get('thumbnails', [{'url':''}])[-1].get('url', '')})
+            if formatted_songs: formatted_sections.append({"section_title": section.get('title', 'Recommended'), "songs": formatted_songs})
         return {"success": True, "sections": formatted_sections}
-    except:
-        return {"success": True, "sections": []}
+    except: return {"success": True, "sections": []}
 
 
 @app.get("/remote", response_class=HTMLResponse)
