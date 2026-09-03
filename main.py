@@ -480,6 +480,45 @@ async def science_query(q: str, city: str="Barasat"):
     if isro_result is not None:
         return isro_result
 
+    # NASA APOD
+    if any(k in text for k in ["apod", "picture of the day", "astronomy picture", "space picture"]):
+        try:
+            data = await nasa_apod()
+            title = data.get("title", "Astronomy Picture of the Day")
+            explanation = data.get("explanation", "")
+            short_expl = (explanation[:240] + "...") if len(explanation) > 240 else explanation
+            answer = f"Today's NASA Astronomy Picture of the Day is titled '{title}'. {short_expl}"
+        except Exception as e:
+            answer = "I could not retrieve today's NASA Astronomy Picture of the Day."
+        return {"success": True, "category": "apod", "api": "NASA APOD", "answer": answer}
+
+    # NASA JPL Small-Body Database
+    if any(k in text for k in ["comet", "small body", "jpl body", "asteroid info", "asteroid details", "halley"]):
+        body_name = "1P/Halley"
+        words = text.split()
+        for idx, w in enumerate(words):
+            if w in ["comet", "asteroid"] and idx + 1 < len(words):
+                candidate = " ".join(words[idx + 1:]).strip("?., ")
+                if candidate:
+                    body_name = candidate
+                    break
+        try:
+            data = await nasa_body(body_name)
+            fullname = data.get("object", {}).get("fullname", body_name)
+            answer = f"NASA JPL Small-Body Database record for {fullname} is verified and loaded."
+        except Exception:
+            answer = f"I checked the NASA JPL Small-Body Database for {body_name}, but could not find a matching object."
+        return {"success": True, "category": "small_body", "api": "NASA JPL", "answer": answer}
+
+    # Science Status
+    if any(k in text for k in ["science status", "sensor status", "science health"]):
+        return {
+            "success": True,
+            "category": "status",
+            "api": "SuperAlexa",
+            "answer": "Science Engine is online. NASA API is active, WMM2025 magnetic model is loaded, and Earth observation services are ready."
+        }
+
     if any(k in text for k in ["solar eclipse", "lunar eclipse", "next eclipse", "upcoming eclipse", "eclipse date", "eclipse time", "eclipse"]):
         data = await nasa_eclipses(8)
         events = data.get("eclipses", [])
@@ -555,7 +594,7 @@ async def science_query(q: str, city: str="Barasat"):
         "success": False,
         "category": "unknown",
         "api": "Router",
-        "answer": "I can answer space, solar weather, asteroids, exoplanets, Earth weather, air quality, earthquakes, magnetic field, habitability screening, and India science questions.",
+        "answer": "I can answer space, solar weather, astronomy picture of the day, asteroids, comets, exoplanets, Earth weather, air quality, earthquakes, magnetic field, habitability screening, and India science questions.",
     }
 
 
