@@ -8,3 +8,4 @@ yt-dlp
 google-api-python-client
 python-dotenv
 pygeomag
+google-generativeai

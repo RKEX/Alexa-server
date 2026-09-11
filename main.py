@@ -2,6 +2,7 @@ import os
 from fastapi import FastAPI, BackgroundTasks, HTTPException, Request
 from fastapi.responses import Response, HTMLResponse
 import edge_tts
+import google.generativeai as genai
 import httpx
 import urllib.parse
 import logging
@@ -3407,3 +3408,105 @@ async def generate_boot_tts():
         return Response(content=bytes(audio_bytes), media_type="audio/mpeg")
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# .env ফাইল থেকে গড'স আই-এর জন্য আলাদা জেমিনি কী লোড করা হচ্ছে
+GEMINI_GODS_EYE_KEY = os.getenv("GEMINI_GODS_EYE_KEY")
+
+# জেমিনি কনফিগার করা
+if GEMINI_GODS_EYE_KEY:
+    genai.configure(api_key=GEMINI_GODS_EYE_KEY)
+    # Gemini 1.5 Flash (তুমি চাইলে 3.5 flash lite এভেলেবেল হলে নাম পরিবর্তন করে দিতে পারো)
+    gods_eye_model = genai.GenerativeModel('gemini-1.5-flash') 
+else:
+    logger.warning("❌ GEMINI_GODS_EYE_KEY is missing in .env!")
+
+
+async def fetch_active_flights(city: str):
+    """ OpenSky Network থেকে নির্দিষ্ট শহরের ওপরের লাইভ ফ্লাইটের ডেটা আনা """
+    try:
+        # প্রথমে শহরের কোঅর্ডিনেটস বের করা
+        loc = await geocode_place(city)
+        lat = loc["latitude"]
+        lon = loc["longitude"]
+        
+        # শহরের চারপাশে প্রায় ৫০ কিলোমিটারের বাউন্ডিং বক্স (Bounding Box) তৈরি করা
+        lamin = lat - 0.5
+        lamax = lat + 0.5
+        lomin = lon - 0.5
+        lomax = lon + 0.5
+        
+        # OpenSky API তে হিট করা (No API Key Required for basic usage)
+        url = f"https://opensky-network.org/api/states/all?lamin={lamin}&lomin={lomin}&lamax={lamax}&lomax={lomax}"
+        
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.get(url)
+            if response.status_code != 200:
+                return None
+            data = response.json()
+            states = data.get("states")
+            
+            if not states:
+                return "No active aircraft detected in the sector."
+            
+            # ডেটা প্রসেস করে ছোট করা (জেমিনির প্রম্পট লিমিট বাঁচানোর জন্য)
+            flight_info = []
+            for state in states[:15]:  # সর্বোচ্চ ১৫টি প্লেনের ডেটা নেব
+                callsign = str(state[1]).strip() or "UNKNOWN"
+                country = str(state[2]).strip()
+                altitude = str(state[7]) + "m" if state[7] else "UNKNOWN"
+                velocity = str(state[9]) + "m/s" if state[9] else "UNKNOWN"
+                flight_info.append(f"Callsign: {callsign}, Origin: {country}, Alt: {altitude}, Speed: {velocity}")
+            
+            return "\n".join(flight_info)
+    except Exception as e:
+        logger.error(f"[God's Eye] Flight fetch error: {e}")
+        return None
+
+
+@app.get("/api/godseye/airspace")
+async def scan_airspace(city: str="London"):
+    """ ESP32 থেকে হিট করার জন্য God's Eye API """
+    if not GEMINI_GODS_EYE_KEY:
+        return {"success": False, "answer": "God's Eye core offline. Missing Gemini API Key."}
+    
+    # ১. কাঁচা ডেটা (Raw Data) সংগ্রহ
+    raw_flight_data = await fetch_active_flights(city)
+    
+    if not raw_flight_data or "No active aircraft" in raw_flight_data:
+        return {
+            "success": True,
+            "api": "OpenSky+Gemini",
+            "answer": f"God's Eye scan complete. Sector {city.upper()} airspace is currently clear. No active signals detected."
+        }
+
+    # ২. জেমিনিকে দিয়ে ট্যাকটিক্যাল রিপোর্ট তৈরি
+    prompt = f"""
+    You are 'God's Eye', a highly advanced, tactical, and robotic surveillance AI. 
+    Analyze the following raw flight data currently over {city.upper()}.
+    
+    Raw Data:
+    {raw_flight_data}
+    
+    Instructions:
+    1. Speak like a military intelligence AI (e.g., J.A.R.V.I.S or God's Eye).
+    2. Give a brief, sharp, and intimidating summary of the airspace.
+    3. Mention the total number of contacts and highlight 1 or 2 notable ones (like high altitude or speed).
+    4. Keep it under 3 sentences. No conversational filler, no empathy.
+    """
+    
+    try:
+        response = gods_eye_model.generate_content(prompt)
+        tactical_report = response.text.replace("*", "").strip()
+        
+        return {
+            "success": True,
+            "api": "OpenSky+Gemini",
+            "answer": tactical_report
+        }
+    except Exception as e:
+        logger.error(f"[God's Eye] Gemini Error: {e}")
+        return {
+            "success": False,
+            "answer": "God's Eye cognitive processor error. Unable to analyze airspace."
+        }
