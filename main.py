@@ -3410,6 +3410,31 @@ async def generate_boot_tts():
         raise HTTPException(status_code=500, detail=str(e))
 
 
+# ==========================================
+# 5. GOD MODE PRE-MADE TTS
+# ==========================================
+@app.get("/god_tts/{action}")
+async def generate_god_tts(action: str):
+    scripts = {
+        "auth_req": "Security protocol triggered. Authorization required. Please state the voice passcode.",
+        "auth_ok": "Passcode accepted. God's Eye protocol activated. Global surveillance, radar, and aerospace networks online.",
+        "auth_fail": "Passcode incorrect. Access denied. Logging unauthorized attempt.",
+        "off": "God's Eye terminated. Standard Alexa protocol restored."
+    }
+    
+    text = scripts.get(action, "Unknown protocol.")
+    
+    try:
+        # Using a tactical, authoritative male voice for God's Eye
+        communicate = edge_tts.Communicate(text, "en-US-ChristopherNeural")
+        audio_bytes = bytearray()
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio": audio_bytes.extend(chunk["data"])
+        return Response(content=bytes(audio_bytes), media_type="audio/mpeg")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 # .env ফাইল থেকে গড'স আই-এর জন্য আলাদা জেমিনি কী লোড করা হচ্ছে
 GEMINI_GODS_EYE_KEY = os.getenv("GEMINI_GODS_EYE_KEY")
 
