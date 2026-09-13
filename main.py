@@ -3405,7 +3405,8 @@ async def generate_boot_tts():
         audio_bytes = bytearray()
         async for chunk in communicate.stream():
             if chunk["type"] == "audio": audio_bytes.extend(chunk["data"])
-        return Response(content=bytes(audio_bytes), media_type="audio/mpeg")
+        # FIX: Added Content-Length and Connection: close headers
+        return Response(content=bytes(audio_bytes), media_type="audio/mpeg", headers={"Content-Length": str(len(audio_bytes)), "Connection": "close"})
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -3430,7 +3431,8 @@ async def generate_god_tts(action: str):
         audio_bytes = bytearray()
         async for chunk in communicate.stream():
             if chunk["type"] == "audio": audio_bytes.extend(chunk["data"])
-        return Response(content=bytes(audio_bytes), media_type="audio/mpeg")
+        # FIX: Added Content-Length and Connection: close headers
+        return Response(content=bytes(audio_bytes), media_type="audio/mpeg", headers={"Content-Length": str(len(audio_bytes)), "Connection": "close"})
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
