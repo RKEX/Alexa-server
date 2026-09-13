@@ -3426,7 +3426,7 @@ async def generate_god_tts(action: str):
     
     try:
         # Using a tactical, authoritative male voice for God's Eye
-        communicate = edge_tts.Communicate(text, "en-US-ChristopherNeural")
+        communicate = edge_tts.Communicate(text, "en-IN-NeerjaNeural")
         audio_bytes = bytearray()
         async for chunk in communicate.stream():
             if chunk["type"] == "audio": audio_bytes.extend(chunk["data"])
@@ -3442,7 +3442,7 @@ GEMINI_GODS_EYE_KEY = os.getenv("GEMINI_GODS_EYE_KEY")
 if GEMINI_GODS_EYE_KEY:
     genai.configure(api_key=GEMINI_GODS_EYE_KEY)
     # Gemini 1.5 Flash (তুমি চাইলে 3.5 flash lite এভেলেবেল হলে নাম পরিবর্তন করে দিতে পারো)
-    gods_eye_model = genai.GenerativeModel('gemini-1.5-flash') 
+    gods_eye_model = genai.GenerativeModel('gemini-3.5-flash-lite') 
 else:
     logger.warning("❌ GEMINI_GODS_EYE_KEY is missing in .env!")
 
