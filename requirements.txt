@@ -1,11 +1,6 @@
 fastapi
 uvicorn
-edge-tts
 httpx
-websockets
-ytmusicapi
-yt-dlp
-google-api-python-client
 python-dotenv
 pygeomag
 google-generativeai
