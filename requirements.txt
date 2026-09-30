@@ -4,3 +4,4 @@ httpx
 python-dotenv
 pygeomag
 google-generativeai
+websockets
