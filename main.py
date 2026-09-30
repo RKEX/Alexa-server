@@ -1,4 +1,6 @@
 import os
+import json
+import base64
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import Response
 import google.generativeai as genai
@@ -75,10 +77,99 @@ async def gemini_live_bridge(websocket: WebSocket):
                     elif message.get("bytes") is not None:
                         await gemini_ws.send(message["bytes"])
 
+            def _find_audio_payloads(node):
+                """Find Gemini Live inline audio payloads anywhere in the response JSON."""
+                found = []
+                if isinstance(node, dict):
+                    # Gemini commonly uses inlineData/data + mimeType, but accept
+                    # snake_case too so protocol naming changes do not break audio.
+                    for key in ("inlineData", "inline_data", "audio"):
+                        obj = node.get(key)
+                        if isinstance(obj, dict):
+                            data = obj.get("data")
+                            mime = obj.get("mimeType") or obj.get("mime_type") or ""
+                            if isinstance(data, str) and data and str(mime).lower().startswith("audio/"):
+                                found.append((data, str(mime)))
+                    # Also accept a direct data/mimeType pair.
+                    data = node.get("data")
+                    mime = node.get("mimeType") or node.get("mime_type") or ""
+                    if isinstance(data, str) and data and str(mime).lower().startswith("audio/"):
+                        found.append((data, str(mime)))
+                    for value in node.values():
+                        found.extend(_find_audio_payloads(value))
+                elif isinstance(node, list):
+                    for value in node:
+                        found.extend(_find_audio_payloads(value))
+                return found
+
+            def _strip_audio_payloads(node):
+                """Keep transcripts/control fields but remove inline audio base64 from JSON."""
+                if isinstance(node, dict):
+                    result = {}
+                    for key, value in node.items():
+                        if key in ("inlineData", "inline_data") and isinstance(value, dict):
+                            clean = dict(value)
+                            if isinstance(clean.get("data"), str):
+                                clean["data"] = ""
+                            result[key] = clean
+                        elif key == "audio" and isinstance(value, dict):
+                            clean = dict(value)
+                            if isinstance(clean.get("data"), str):
+                                clean["data"] = ""
+                            result[key] = clean
+                        else:
+                            result[key] = _strip_audio_payloads(value)
+                    return result
+                if isinstance(node, list):
+                    return [_strip_audio_payloads(value) for value in node]
+                return node
+
             async def gemini_to_esp():
                 async for message in gemini_ws:
                     if isinstance(message, bytes):
+                        # Preserve genuine binary frames exactly.
+                        logger.info(f"[GEMINI BRIDGE] Gemini binary frame -> ESP32: {len(message)} bytes")
                         await websocket.send_bytes(message)
+                        continue
+
+                    # Gemini Live normally delivers JSON text frames. Do not blindly
+                    # forward an audio-bearing JSON frame: decode its base64 on Render
+                    # and send the PCM as a real binary WebSocket frame. This avoids
+                    # ESP32-side JSON/base64 truncation and gives us exact byte counts.
+                    try:
+                        payload = json.loads(message)
+                    except (TypeError, json.JSONDecodeError):
+                        await websocket.send_text(message)
+                        continue
+
+                    audio_payloads = _find_audio_payloads(payload)
+                    total_audio = 0
+
+                    for index, (audio_b64, mime) in enumerate(audio_payloads, 1):
+                        try:
+                            pcm = base64.b64decode(audio_b64, validate=False)
+                        except Exception as exc:
+                            logger.warning(f"[GEMINI BRIDGE] Audio base64 decode failed: {exc}")
+                            continue
+
+                        if pcm:
+                            total_audio += len(pcm)
+                            logger.info(
+                                f"[GEMINI AUDIO] chunk={index} base64_chars={len(audio_b64)} "
+                                f"pcm_bytes={len(pcm)} mime={mime}"
+                            )
+                            await websocket.send_bytes(pcm)
+
+                    # Forward the control/transcript portion as JSON too. Audio data
+                    # itself is blanked so ESP32 does not play the same chunk twice.
+                    if audio_payloads:
+                        clean_payload = _strip_audio_payloads(payload)
+                        clean_message = json.dumps(clean_payload, separators=(",", ":"), ensure_ascii=False)
+                        logger.info(
+                            f"[GEMINI BRIDGE] text frame -> ESP32: {len(message)} chars "
+                            f"(audio extracted={total_audio} bytes)"
+                        )
+                        await websocket.send_text(clean_message)
                     else:
                         await websocket.send_text(message)
 
