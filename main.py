@@ -15,6 +15,105 @@ logger = logging.getLogger(__name__)
 app = FastAPI()
 
 # ============================================================
+# 🎙️ FRIDAY — GEMINI 3.8 LIVE RAW WEBSOCKET BRIDGE
+# ESP32 <-> Render <-> Gemini Live
+# The bridge is intentionally transparent: it does NOT buffer a
+# sentence, run TTS, or wait for turn completion. Every frame is
+# forwarded immediately in both directions.
+# ============================================================
+
+from fastapi import WebSocket, WebSocketDisconnect
+import websockets
+
+GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live")
+GEMINI_LIVE_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_LIVE_WS_HOST = "generativelanguage.googleapis.com"
+GEMINI_LIVE_WS_PATH = "/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent"
+
+
+@app.websocket("/ws/gemini-bridge")
+async def gemini_live_bridge(websocket: WebSocket):
+    """Transparent realtime WebSocket bridge for Friday.
+
+    ESP32 speaks the Gemini Live wire protocol exactly as before. Render
+    opens the real Gemini Live socket using the server-side API key and
+    forwards text/binary frames immediately in both directions.
+    """
+    await websocket.accept()
+
+    if not GEMINI_LIVE_API_KEY:
+        logger.error("[GEMINI BRIDGE] GEMINI_API_KEY is missing on Render")
+        await websocket.close(code=1011, reason="Gemini API key not configured")
+        return
+
+    gemini_uri = (
+        f"wss://{GEMINI_LIVE_WS_HOST}{GEMINI_LIVE_WS_PATH}"
+        f"?key={urllib.parse.quote(GEMINI_LIVE_API_KEY, safe='')}"
+    )
+
+    logger.info("[GEMINI BRIDGE] ESP32 connected; opening Gemini Live socket")
+
+    try:
+        async with websockets.connect(
+            gemini_uri,
+            ping_interval=20,
+            ping_timeout=20,
+            close_timeout=2,
+            max_size=None,
+            compression=None,
+        ) as gemini_ws:
+            logger.info("[GEMINI BRIDGE] Gemini Live connected")
+
+            async def esp_to_gemini():
+                while True:
+                    message = await websocket.receive()
+                    msg_type = message.get("type")
+                    if msg_type == "websocket.disconnect":
+                        raise WebSocketDisconnect()
+                    if message.get("text") is not None:
+                        await gemini_ws.send(message["text"])
+                    elif message.get("bytes") is not None:
+                        await gemini_ws.send(message["bytes"])
+
+            async def gemini_to_esp():
+                async for message in gemini_ws:
+                    if isinstance(message, bytes):
+                        await websocket.send_bytes(message)
+                    else:
+                        await websocket.send_text(message)
+
+            forward_tasks = [
+                asyncio.create_task(esp_to_gemini()),
+                asyncio.create_task(gemini_to_esp()),
+            ]
+
+            done, pending = await asyncio.wait(
+                forward_tasks,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+            for task in done:
+                exc = task.exception()
+                if exc and not isinstance(exc, WebSocketDisconnect):
+                    logger.warning(f"[GEMINI BRIDGE] Forwarder ended: {exc}")
+
+    except WebSocketDisconnect:
+        logger.info("[GEMINI BRIDGE] ESP32 disconnected")
+    except Exception as exc:
+        logger.exception(f"[GEMINI BRIDGE] Bridge error: {exc}")
+        try:
+            await websocket.close(code=1011, reason="Gemini bridge error")
+        except Exception:
+            pass
+    finally:
+        logger.info("[GEMINI BRIDGE] Session closed")
+
+
+# ============================================================
 # ⚙️ GLOBAL CONFIG
 # ============================================================
 DEFAULT_CITY = os.getenv("DEFAULT_CITY", "Barasat")
