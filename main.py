@@ -226,6 +226,17 @@ async def gemini_live_bridge(websocket: WebSocket):
                             await websocket.send_text(stripped)
                             continue
 
+                        sc = payload.get("serverContent") or {}
+                        if sc.get("interrupted"):
+                            # Gemini has accepted a user barge-in. Never flush the
+                            # previous assistant turn's pending PCM after this point.
+                            pcm_accumulator.clear()
+                            control_json = _build_lightweight_control_json(payload)
+                            if control_json:
+                                await websocket.send_text(control_json)
+                            logger.info("[GEMINI BRIDGE] interruption forwarded; stale PCM discarded")
+                            continue
+
                         audio_payloads = list(dict.fromkeys(_find_audio_payloads(payload)))
                         for audio_b64, mime in audio_payloads:
                             try:
