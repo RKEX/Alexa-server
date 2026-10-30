@@ -142,7 +142,11 @@ async def gemini_live_bridge(websocket: WebSocket):
                         await websocket.send_text(message)
                         continue
 
-                    audio_payloads = _find_audio_payloads(payload)
+                    # The recursive walker can encounter the same inlineData
+                    # object both as a recognized container and as a nested
+                    # direct data/mimeType pair. Deduplicate by payload + MIME
+                    # so each PCM chunk is sent to the ESP32 exactly once.
+                    audio_payloads = list(dict.fromkeys(_find_audio_payloads(payload)))
                     total_audio = 0
 
                     for index, (audio_b64, mime) in enumerate(audio_payloads, 1):
