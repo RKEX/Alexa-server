@@ -73,19 +73,56 @@ def _build_lightweight_control_json(payload: dict) -> str | None:
     return json.dumps(out, separators=(",", ":"), ensure_ascii=False)
 
 
+# Keep only one active ESP32 -> Gemini bridge in this Render worker.
+# A reconnecting ESP32 must not leave an older Gemini socket holding the same
+# Live session/resumption handle.
+_active_bridge_task = None
+_active_bridge_websocket = None
+_invalid_resume_handles: set[str] = set()
+
+
 @app.websocket("/ws/gemini-bridge")
 async def gemini_live_bridge(websocket: WebSocket):
+    global _active_bridge_task, _active_bridge_websocket
+
     await websocket.accept()
+    current_task = asyncio.current_task()
+
+    # Replace an older bridge before opening another Gemini Live socket.
+    previous_task = _active_bridge_task
+    previous_websocket = _active_bridge_websocket
+    _active_bridge_task = current_task
+    _active_bridge_websocket = websocket
+
+    if previous_task and previous_task is not current_task and not previous_task.done():
+        logger.warning("[GEMINI BRIDGE] Replacing stale ESP32 bridge before reconnect")
+        try:
+            if previous_websocket is not None:
+                await previous_websocket.close(code=1012, reason="Replaced by reconnecting ESP32")
+        except Exception:
+            pass
+        previous_task.cancel()
+        await asyncio.gather(previous_task, return_exceptions=True)
+        # Give Gemini a short moment to release the previous BidiGenerateContent socket.
+        await asyncio.sleep(0.35)
 
     if not GEMINI_LIVE_API_KEY:
         logger.error("[GEMINI BRIDGE] GEMINI_API_KEY is missing on Render")
-        await websocket.close(code=1011, reason="Gemini API key not configured")
+        try:
+            await websocket.close(code=1011, reason="Gemini API key not configured")
+        except Exception:
+            pass
+        if _active_bridge_task is current_task:
+            _active_bridge_task = None
+            _active_bridge_websocket = None
         return
 
     gemini_uri = (
         f"wss://{GEMINI_LIVE_WS_HOST}{GEMINI_LIVE_WS_PATH}"
         f"?key={urllib.parse.quote(GEMINI_LIVE_API_KEY, safe='')}"
     )
+    current_resume_handle = ""
+    bridge_failed = False
 
     logger.info("[GEMINI BRIDGE] ESP32 connected; opening Gemini Live socket")
 
@@ -94,102 +131,149 @@ async def gemini_live_bridge(websocket: WebSocket):
             gemini_uri,
             ping_interval=20,
             ping_timeout=20,
-            close_timeout=5,
+            close_timeout=3,
             max_size=None,
             compression=None,
+            open_timeout=15,
         ) as gemini_ws:
             logger.info("[GEMINI BRIDGE] Gemini Live connected")
 
             async def esp_to_gemini():
+                nonlocal current_resume_handle
                 while True:
                     message = await websocket.receive()
                     msg_type = message.get("type")
                     if msg_type == "websocket.disconnect":
                         raise WebSocketDisconnect()
+
                     if message.get("text") is not None:
-                        await gemini_ws.send(message["text"])
+                        outgoing = message["text"]
+                        # If Gemini rejected a prior resume handle, strip only that handle
+                        # and start a fresh Live session instead of retrying the same failure.
+                        try:
+                            parsed = json.loads(outgoing)
+                            setup = parsed.get("setup") if isinstance(parsed, dict) else None
+                            if isinstance(setup, dict):
+                                resumption = setup.get("sessionResumption")
+                                if isinstance(resumption, dict):
+                                    handle = resumption.get("handle")
+                                    if isinstance(handle, str) and handle:
+                                        current_resume_handle = handle
+                                        if handle in _invalid_resume_handles:
+                                            logger.warning("[GEMINI BRIDGE] Known-invalid resume handle; starting fresh session")
+                                            resumption.pop("handle", None)
+                                            if not resumption:
+                                                setup.pop("sessionResumption", None)
+                                            outgoing = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False)
+                        except (TypeError, json.JSONDecodeError):
+                            pass
+                        await gemini_ws.send(outgoing)
                     elif message.get("bytes") is not None:
                         raw_bytes = message["bytes"]
+                        # ESP32 sends JSON as text; preserve binary PCM/other frames as binary.
                         try:
                             text_frame = raw_bytes.decode("utf-8")
-                            await gemini_ws.send(text_frame)
+                            if text_frame.lstrip().startswith("{"):
+                                await gemini_ws.send(text_frame)
+                            else:
+                                await gemini_ws.send(raw_bytes)
                         except UnicodeDecodeError:
                             await gemini_ws.send(raw_bytes)
 
             async def gemini_to_esp():
                 pcm_accumulator = bytearray()
+                try:
+                    async for message in gemini_ws:
+                        text_msg = None
+                        if isinstance(message, bytes):
+                            try:
+                                decoded_str = message.decode("utf-8")
+                                if decoded_str.strip().startswith("{"):
+                                    text_msg = decoded_str
+                            except UnicodeDecodeError:
+                                text_msg = None
+                            if text_msg is None:
+                                if len(message) >= 4:
+                                    await websocket.send_bytes(message)
+                                continue
+                        else:
+                            text_msg = message
 
-                async for message in gemini_ws:
-                    text_msg = None
-                    if isinstance(message, bytes):
-                        try:
-                            decoded_str = message.decode("utf-8")
-                            if decoded_str.strip().startswith("{"):
-                                text_msg = decoded_str
-                        except UnicodeDecodeError:
-                            text_msg = None
-
-                        if text_msg is None:
-                            if len(message) >= 64:
-                                await websocket.send_bytes(message)
+                        stripped = text_msg.strip()
+                        if not stripped or stripped == "{}":
                             continue
-                    else:
-                        text_msg = message
-
-                    # Ignore 3-byte empty keepalive frames "{}\n"
-                    stripped = text_msg.strip()
-                    if not stripped or stripped == "{}":
-                        continue
-
-                    try:
-                        payload = json.loads(stripped)
-                    except (TypeError, json.JSONDecodeError):
-                        continue
-
-                    if "setupComplete" in payload:
-                        logger.info("✅ [GEMINI BRIDGE] setupComplete -> ESP32")
-                        await websocket.send_text(stripped)
-                        continue
-
-                    if "error" in payload:
-                        logger.error(f"❌ [GEMINI BRIDGE] Google API Error: {payload['error']}")
-                        await websocket.send_text(stripped)
-                        continue
-
-                    # Extract inline audio base64 and stream clean even-sized PCM chunks
-                    audio_payloads = list(dict.fromkeys(_find_audio_payloads(payload)))
-                    for audio_b64, mime in audio_payloads:
                         try:
-                            pcm = base64.b64decode(audio_b64, validate=False)
-                        except Exception:
+                            payload = json.loads(stripped)
+                        except (TypeError, json.JSONDecodeError):
                             continue
 
-                        if len(pcm) >= 4:
-                            pcm_accumulator.extend(pcm)
-                            # Send in optimal 2048-byte chunks to avoid SSL fragmentation on ESP32
-                            while len(pcm_accumulator) >= 2048:
-                                chunk = bytes(pcm_accumulator[:2048])
-                                del pcm_accumulator[:2048]
-                                await websocket.send_bytes(chunk)
+                        if "error" in payload:
+                            err_text = json.dumps(payload["error"], ensure_ascii=False).lower()
+                            if ("requested entity was not found" in err_text or
+                                    "already connected to an existing client" in err_text):
+                                if current_resume_handle:
+                                    _invalid_resume_handles.add(current_resume_handle)
+                                    # Bound the set so old session handles don't grow forever.
+                                    if len(_invalid_resume_handles) > 32:
+                                        _invalid_resume_handles.clear()
+                                logger.warning("[GEMINI BRIDGE] Gemini rejected the resume/session; next reconnect will use a fresh session")
+                            logger.error("[GEMINI BRIDGE] Google API error: %s", payload["error"])
+                            await websocket.send_text(stripped)
+                            continue
 
-                    # Flush any remaining PCM when turnComplete arrives or if accumulator has data
-                    sc = payload.get("serverContent") or {}
-                    if len(pcm_accumulator) >= 4 and (sc.get("turnComplete") or not audio_payloads):
-                        even_len = len(pcm_accumulator) & ~1
-                        if even_len >= 4:
-                            await websocket.send_bytes(bytes(pcm_accumulator[:even_len]))
-                        pcm_accumulator.clear()
+                        if "setupComplete" in payload:
+                            logger.info("[GEMINI BRIDGE] setupComplete -> ESP32")
+                            await websocket.send_text(stripped)
+                            continue
 
-                    # Forward ONLY meaningful control/transcript JSON (drops 119-byte empty skeletons!)
-                    control_json = _build_lightweight_control_json(payload)
-                    if control_json:
-                        await websocket.send_text(control_json)
+                        audio_payloads = list(dict.fromkeys(_find_audio_payloads(payload)))
+                        for audio_b64, mime in audio_payloads:
+                            try:
+                                pcm = base64.b64decode(audio_b64, validate=False)
+                            except Exception as exc:
+                                logger.warning("[GEMINI BRIDGE] Audio base64 decode failed: %s", exc)
+                                continue
+                            if len(pcm) >= 2:
+                                pcm_accumulator.extend(pcm)
+                                # 2048-byte chunks are ~43 ms at 24 kHz mono PCM.
+                                # Keep the stream continuous while avoiding oversized TLS writes.
+                                while len(pcm_accumulator) >= 2048:
+                                    chunk = bytes(pcm_accumulator[:2048])
+                                    del pcm_accumulator[:2048]
+                                    await websocket.send_bytes(chunk)
 
-            forward_tasks = [
-                asyncio.create_task(esp_to_gemini()),
-                asyncio.create_task(gemini_to_esp()),
-            ]
+                        sc = payload.get("serverContent") or {}
+                        if len(pcm_accumulator) >= 2 and (sc.get("turnComplete") or not audio_payloads):
+                            even_len = len(pcm_accumulator) & ~1
+                            if even_len >= 2:
+                                await websocket.send_bytes(bytes(pcm_accumulator[:even_len]))
+                            pcm_accumulator.clear()
 
+                        control_json = _build_lightweight_control_json(payload)
+                        if control_json:
+                            await websocket.send_text(control_json)
+                except websockets.exceptions.ConnectionClosed as exc:
+                    reason = str(getattr(exc, "reason", "") or "")
+                    code = getattr(exc, "code", None)
+                    reason_lower = reason.lower()
+                    if code == 1008 and (
+                        "requested entity was not found" in reason_lower or
+                        "already connected to an existing client" in reason_lower
+                    ):
+                        if current_resume_handle:
+                            _invalid_resume_handles.add(current_resume_handle)
+                            if len(_invalid_resume_handles) > 32:
+                                _invalid_resume_handles.clear()
+                        logger.warning(
+                            "[GEMINI BRIDGE] Gemini closed with policy code %s (%s); invalidated current resume handle",
+                            code, reason,
+                        )
+                    raise
+
+            forward_tasks = {
+                asyncio.create_task(esp_to_gemini(), name="esp_to_gemini"),
+                asyncio.create_task(gemini_to_esp(), name="gemini_to_esp"),
+            }
             done, pending = await asyncio.wait(
                 forward_tasks,
                 return_when=asyncio.FIRST_COMPLETED,
@@ -200,20 +284,39 @@ async def gemini_live_bridge(websocket: WebSocket):
             await asyncio.gather(*pending, return_exceptions=True)
 
             for task in done:
-                exc = task.exception()
-                if exc and not isinstance(exc, WebSocketDisconnect):
-                    logger.warning(f"[GEMINI BRIDGE] Forwarder ended: {exc}")
+                try:
+                    exc = task.exception()
+                except asyncio.CancelledError:
+                    exc = None
+                if exc is not None and not isinstance(exc, WebSocketDisconnect):
+                    bridge_failed = True
+                    logger.warning("[GEMINI BRIDGE] %s ended: %s", task.get_name(), exc)
+                elif isinstance(exc, WebSocketDisconnect):
+                    logger.info("[GEMINI BRIDGE] ESP32 WebSocket disconnected")
+
+            if bridge_failed:
+                try:
+                    await websocket.close(code=1012, reason="Gemini Live connection ended; reconnect")
+                except Exception:
+                    pass
 
     except WebSocketDisconnect:
         logger.info("[GEMINI BRIDGE] ESP32 disconnected")
+    except asyncio.CancelledError:
+        logger.info("[GEMINI BRIDGE] Older bridge cancelled during reconnect cleanup")
+        raise
     except Exception as exc:
-        logger.exception(f"[GEMINI BRIDGE] Bridge error: {exc}")
+        logger.exception("[GEMINI BRIDGE] Bridge error: %s", exc)
         try:
-            await websocket.close(code=1011, reason=str(exc)[:120])
+            await websocket.close(code=1012, reason="Gemini Live bridge restarting")
         except Exception:
             pass
     finally:
         logger.info("[GEMINI BRIDGE] Session closed")
+        # An old bridge's finally block must never clear a newer active connection.
+        if _active_bridge_task is current_task:
+            _active_bridge_task = None
+            _active_bridge_websocket = None
 
 
 # ============================================================
