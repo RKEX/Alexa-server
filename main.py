@@ -254,15 +254,19 @@ async def gemini_live_bridge(websocket: WebSocket):
                                 continue
                             if len(pcm) >= 2:
                                 pcm_accumulator.extend(pcm)
-                                # 2048-byte chunks are ~43 ms at 24 kHz mono PCM.
-                                # Keep the stream continuous while avoiding oversized TLS writes.
-                                while len(pcm_accumulator) >= 2048:
-                                    chunk = bytes(pcm_accumulator[:2048])
-                                    del pcm_accumulator[:2048]
+                                # Send 4096-byte (~85 ms at 24 kHz mono PCM) frames.
+                                # Larger, regular frames reduce tiny writes and help the
+                                # ESP32 maintain a continuous speaker jitter buffer.
+                                while len(pcm_accumulator) >= 4096:
+                                    chunk = bytes(pcm_accumulator[:4096])
+                                    del pcm_accumulator[:4096]
                                     await websocket.send_bytes(chunk)
 
                         sc = payload.get("serverContent") or {}
-                        if len(pcm_accumulator) >= 2 and (sc.get("turnComplete") or not audio_payloads):
+                        # Do NOT flush a partial PCM frame merely because a transcript
+                        # or control-only message arrived. That created many tiny audio
+                        # writes and audible gaps. Flush only at the actual turn end.
+                        if sc.get("turnComplete") and len(pcm_accumulator) >= 2:
                             even_len = len(pcm_accumulator) & ~1
                             if even_len >= 2:
                                 await websocket.send_bytes(bytes(pcm_accumulator[:even_len]))
