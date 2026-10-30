@@ -228,16 +228,19 @@ async def gemini_live_bridge(websocket: WebSocket):
 
                         sc = payload.get("serverContent") or {}
                         if sc.get("interrupted"):
-                            # Drop only PCM buffered from the PREVIOUS assistant turn.
-                            # Do not return/continue here: some Live frames can carry
-                            # interruption control and fresh response content together.
-                            # Skipping the whole frame silently discards that audio.
+                            # Gemini has accepted a user barge-in. Never flush the
+                            # previous assistant turn's pending PCM after this point.
                             pcm_accumulator.clear()
-                            logger.info("[GEMINI BRIDGE] interruption received; stale buffered PCM discarded")
+                            control_json = _build_lightweight_control_json(payload)
+                            if control_json:
+                                await websocket.send_text(control_json)
+                            logger.info("[GEMINI BRIDGE] interruption forwarded; stale PCM discarded")
+                            continue
 
                         # Forward transcript/control FIRST. The ESP32 uses a fresh
-                        # outputTranscription event to release its barge-in audio gate.
-                        # Crucially, still inspect this same payload for audio below.
+                        # outputTranscription event to release its barge-in audio gate;
+                        # if PCM arrives first, the valid first chunk of the new reply
+                        # is incorrectly dropped (or stale audio can leak through).
                         control_json = _build_lightweight_control_json(payload)
                         if control_json:
                             await websocket.send_text(control_json)
@@ -250,21 +253,16 @@ async def gemini_live_bridge(websocket: WebSocket):
                                 logger.warning("[GEMINI BRIDGE] Audio base64 decode failed: %s", exc)
                                 continue
                             if len(pcm) >= 2:
-                                logger.debug("[GEMINI BRIDGE] decoded audio payload: %d bytes (%s)", len(pcm), mime)
                                 pcm_accumulator.extend(pcm)
-                                # Send 4096-byte (~85 ms at 24 kHz mono PCM) frames.
-                                # Larger, regular frames reduce tiny writes and help the
-                                # ESP32 maintain a continuous speaker jitter buffer.
-                                while len(pcm_accumulator) >= 4096:
-                                    chunk = bytes(pcm_accumulator[:4096])
-                                    del pcm_accumulator[:4096]
+                                # 2048-byte chunks are ~43 ms at 24 kHz mono PCM.
+                                # Keep the stream continuous while avoiding oversized TLS writes.
+                                while len(pcm_accumulator) >= 2048:
+                                    chunk = bytes(pcm_accumulator[:2048])
+                                    del pcm_accumulator[:2048]
                                     await websocket.send_bytes(chunk)
 
                         sc = payload.get("serverContent") or {}
-                        # Do NOT flush a partial PCM frame merely because a transcript
-                        # or control-only message arrived. That created many tiny audio
-                        # writes and audible gaps. Flush only at the actual turn end.
-                        if sc.get("turnComplete") and len(pcm_accumulator) >= 2:
+                        if len(pcm_accumulator) >= 2 and (sc.get("turnComplete") or not audio_payloads):
                             even_len = len(pcm_accumulator) & ~1
                             if even_len >= 2:
                                 await websocket.send_bytes(bytes(pcm_accumulator[:even_len]))
