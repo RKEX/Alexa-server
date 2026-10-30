@@ -37,12 +37,8 @@ def _find_audio_payloads(node):
             if isinstance(obj, dict):
                 data = obj.get("data")
                 mime = obj.get("mimeType") or obj.get("mime_type") or ""
-                if isinstance(data, str) and data and (not mime or str(mime).lower().startswith("audio/")):
+                if isinstance(data, str) and len(data) >= 8 and (not mime or str(mime).lower().startswith("audio/")):
                     found.append((data, str(mime or "audio/pcm")))
-        data = node.get("data")
-        mime = node.get("mimeType") or node.get("mime_type") or ""
-        if isinstance(data, str) and data and str(mime).lower().startswith("audio/"):
-            found.append((data, str(mime)))
         for value in node.values():
             found.extend(_find_audio_payloads(value))
     elif isinstance(node, list):
@@ -51,22 +47,30 @@ def _find_audio_payloads(node):
     return found
 
 
-def _strip_audio_payloads(node):
-    """Keep transcripts/control fields but remove inline audio base64 from JSON."""
-    if isinstance(node, dict):
-        result = {}
-        for key, value in node.items():
-            if key in ("inlineData", "inline_data", "audio") and isinstance(value, dict):
-                clean = dict(value)
-                if isinstance(clean.get("data"), str):
-                    clean["data"] = ""
-                result[key] = clean
-            else:
-                result[key] = _strip_audio_payloads(value)
-        return result
-    if isinstance(node, list):
-        return [_strip_audio_payloads(value) for value in node]
-    return node
+def _build_lightweight_control_json(payload: dict) -> str | None:
+    """Only forward meaningful control/transcript JSON to ESP32.
+    Drops empty {} keepalives and stripped 119-byte inlineData skeletons!
+    """
+    if not isinstance(payload, dict) or not payload:
+        return None
+
+    out = {}
+    for top_key in ("setupComplete", "sessionResumptionUpdate", "goAway", "toolCall", "error"):
+        if top_key in payload:
+            out[top_key] = payload[top_key]
+
+    sc = payload.get("serverContent")
+    if isinstance(sc, dict):
+        sc_out = {}
+        for k in ("turnComplete", "interrupted", "inputTranscription", "outputTranscription", "interimInputTranscription"):
+            if k in sc and sc[k]:
+                sc_out[k] = sc[k]
+        if sc_out:
+            out["serverContent"] = sc_out
+
+    if not out:
+        return None
+    return json.dumps(out, separators=(",", ":"), ensure_ascii=False)
 
 
 @app.websocket("/ws/gemini-bridge")
@@ -105,7 +109,6 @@ async def gemini_live_bridge(websocket: WebSocket):
                     if message.get("text") is not None:
                         await gemini_ws.send(message["text"])
                     elif message.get("bytes") is not None:
-                        # If ESP32 sends bytes that are actually JSON, decode to str for Gemini
                         raw_bytes = message["bytes"]
                         try:
                             text_frame = raw_bytes.decode("utf-8")
@@ -114,9 +117,9 @@ async def gemini_live_bridge(websocket: WebSocket):
                             await gemini_ws.send(raw_bytes)
 
             async def gemini_to_esp():
+                pcm_accumulator = bytearray()
+
                 async for message in gemini_ws:
-                    # CRITICAL FIX: Google's BidiGenerateContent often sends JSON as UTF-8 bytes frames!
-                    # Always try to decode bytes as UTF-8 JSON first before treating as raw binary.
                     text_msg = None
                     if isinstance(message, bytes):
                         try:
@@ -127,55 +130,60 @@ async def gemini_live_bridge(websocket: WebSocket):
                             text_msg = None
 
                         if text_msg is None:
-                            logger.info(f"[GEMINI BRIDGE] Pure binary frame -> ESP32: {len(message)} bytes")
-                            await websocket.send_bytes(message)
+                            if len(message) >= 64:
+                                await websocket.send_bytes(message)
                             continue
                     else:
                         text_msg = message
 
-                    # Now parse the JSON text message
-                    try:
-                        payload = json.loads(text_msg)
-                    except (TypeError, json.JSONDecodeError):
-                        await websocket.send_text(text_msg)
+                    # Ignore 3-byte empty keepalive frames "{}\n"
+                    stripped = text_msg.strip()
+                    if not stripped or stripped == "{}":
                         continue
 
-                    # Log setupComplete or errors clearly on Render logs
+                    try:
+                        payload = json.loads(stripped)
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+
                     if "setupComplete" in payload:
-                        logger.info("✅ [GEMINI BRIDGE] setupComplete received from Google -> forwarding as TEXT to ESP32")
-                        await websocket.send_text(text_msg)
+                        logger.info("✅ [GEMINI BRIDGE] setupComplete -> ESP32")
+                        await websocket.send_text(stripped)
                         continue
 
                     if "error" in payload:
                         logger.error(f"❌ [GEMINI BRIDGE] Google API Error: {payload['error']}")
-                        await websocket.send_text(text_msg)
+                        await websocket.send_text(stripped)
                         continue
 
-                    # Extract inline audio base64, decode to raw 16-bit PCM, and send as Binary frame to ESP32
+                    # Extract inline audio base64 and stream clean even-sized PCM chunks
                     audio_payloads = list(dict.fromkeys(_find_audio_payloads(payload)))
-                    total_audio = 0
-
-                    for index, (audio_b64, mime) in enumerate(audio_payloads, 1):
+                    for audio_b64, mime in audio_payloads:
                         try:
                             pcm = base64.b64decode(audio_b64, validate=False)
-                        except Exception as exc:
-                            logger.warning(f"[GEMINI BRIDGE] Audio base64 decode failed: {exc}")
+                        except Exception:
                             continue
 
-                        if pcm:
-                            total_audio += len(pcm)
-                            # Slice large PCM chunks into 4096-byte frames so ESP32 WebSocketsClient doesn't drop them
-                            chunk_size = 4096
-                            for offset in range(0, len(pcm), chunk_size):
-                                await websocket.send_bytes(pcm[offset:offset + chunk_size])
+                        if len(pcm) >= 4:
+                            pcm_accumulator.extend(pcm)
+                            # Send in optimal 2048-byte chunks to avoid SSL fragmentation on ESP32
+                            while len(pcm_accumulator) >= 2048:
+                                chunk = bytes(pcm_accumulator[:2048])
+                                del pcm_accumulator[:2048]
+                                await websocket.send_bytes(chunk)
 
-                    if total_audio > 0:
-                        logger.info(f"🔊 [GEMINI AUDIO] Extracted & streamed {total_audio} PCM bytes to ESP32")
-                        clean_payload = _strip_audio_payloads(payload)
-                        clean_message = json.dumps(clean_payload, separators=(",", ":"), ensure_ascii=False)
-                        await websocket.send_text(clean_message)
-                    else:
-                        await websocket.send_text(text_msg)
+                    # Flush any remaining PCM when turnComplete arrives or if accumulator has data
+                    sc = payload.get("serverContent") or {}
+                    if len(pcm_accumulator) >= 4 and (sc.get("turnComplete") or not audio_payloads):
+                        even_len = len(pcm_accumulator) & ~1
+                        if even_len >= 4:
+                            await websocket.send_bytes(bytes(pcm_accumulator[:even_len]))
+                        pcm_accumulator.clear()
+
+                    # Forward ONLY meaningful control/transcript JSON (drops 119-byte empty skeletons!)
+                    control_json = _build_lightweight_control_json(payload)
+                    if control_json:
+                        await websocket.send_text(control_json)
 
             forward_tasks = [
                 asyncio.create_task(esp_to_gemini()),
@@ -209,7 +217,7 @@ async def gemini_live_bridge(websocket: WebSocket):
 
 
 # ============================================================
-# ⚙️ GLOBAL CONFIG & SCIENCE ENGINE (UNCHANGED)
+# ⚙️ GLOBAL CONFIG & SCIENCE ENGINE
 # ============================================================
 DEFAULT_CITY = os.getenv("DEFAULT_CITY", "Barasat")
 DEFAULT_PIN = os.getenv("DEFAULT_PIN", "700124")
