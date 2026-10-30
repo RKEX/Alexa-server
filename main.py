@@ -237,6 +237,14 @@ async def gemini_live_bridge(websocket: WebSocket):
                             logger.info("[GEMINI BRIDGE] interruption forwarded; stale PCM discarded")
                             continue
 
+                        # Forward transcript/control FIRST. The ESP32 uses a fresh
+                        # outputTranscription event to release its barge-in audio gate;
+                        # if PCM arrives first, the valid first chunk of the new reply
+                        # is incorrectly dropped (or stale audio can leak through).
+                        control_json = _build_lightweight_control_json(payload)
+                        if control_json:
+                            await websocket.send_text(control_json)
+
                         audio_payloads = list(dict.fromkeys(_find_audio_payloads(payload)))
                         for audio_b64, mime in audio_payloads:
                             try:
@@ -259,10 +267,6 @@ async def gemini_live_bridge(websocket: WebSocket):
                             if even_len >= 2:
                                 await websocket.send_bytes(bytes(pcm_accumulator[:even_len]))
                             pcm_accumulator.clear()
-
-                        control_json = _build_lightweight_control_json(payload)
-                        if control_json:
-                            await websocket.send_text(control_json)
                 except websockets.exceptions.ConnectionClosed as exc:
                     reason = str(getattr(exc, "reason", "") or "")
                     code = getattr(exc, "code", None)
