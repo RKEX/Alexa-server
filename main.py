@@ -252,19 +252,33 @@ async def gemini_live_bridge(websocket: WebSocket):
                             except Exception as exc:
                                 logger.warning("[GEMINI BRIDGE] Audio base64 decode failed: %s", exc)
                                 continue
+
+                            # Gemini Live audio is 16-bit PCM. Keep sample boundaries
+                            # intact even if a provider payload is split unusually.
                             if len(pcm) >= 2:
+                                if len(pcm) & 1:
+                                    logger.warning(
+                                        "[GEMINI BRIDGE] Ignoring odd trailing PCM byte (payload=%d)",
+                                        len(pcm),
+                                    )
+                                    pcm = pcm[:-1]
                                 pcm_accumulator.extend(pcm)
-                                # 2048-byte chunks are ~43 ms at 24 kHz mono PCM.
-                                # Keep the stream continuous while avoiding oversized TLS writes.
+
+                                # Emit fixed-size, sample-aligned frames. Do NOT flush
+                                # a short tail merely because a metadata/transcription
+                                # event arrived without audio; that creates irregular
+                                # tiny network writes and avoidable playback jitter.
                                 while len(pcm_accumulator) >= 2048:
                                     chunk = bytes(pcm_accumulator[:2048])
                                     del pcm_accumulator[:2048]
                                     await websocket.send_bytes(chunk)
 
                         sc = payload.get("serverContent") or {}
-                        if len(pcm_accumulator) >= 2 and (sc.get("turnComplete") or not audio_payloads):
+                        if sc.get("turnComplete") and pcm_accumulator:
+                            # A turn boundary is the correct place to send the final
+                            # partial frame. Preserve 16-bit PCM alignment.
                             even_len = len(pcm_accumulator) & ~1
-                            if even_len >= 2:
+                            if even_len:
                                 await websocket.send_bytes(bytes(pcm_accumulator[:even_len]))
                             pcm_accumulator.clear()
                 except websockets.exceptions.ConnectionClosed as exc:
@@ -294,20 +308,26 @@ async def gemini_live_bridge(websocket: WebSocket):
                 return_when=asyncio.FIRST_COMPLETED,
             )
 
+            # One direction ending means the duplex bridge is no longer usable.
+            # Cancel the sibling, then gather BOTH tasks so every exception is
+            # retrieved (including the task that completed first).
             for task in pending:
                 task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
 
-            for task in done:
-                try:
-                    exc = task.exception()
-                except asyncio.CancelledError:
-                    exc = None
-                if exc is not None and not isinstance(exc, WebSocketDisconnect):
-                    bridge_failed = True
-                    logger.warning("[GEMINI BRIDGE] %s ended: %s", task.get_name(), exc)
-                elif isinstance(exc, WebSocketDisconnect):
+            task_results = await asyncio.gather(*forward_tasks, return_exceptions=True)
+            for task, result in zip(forward_tasks, task_results):
+                if isinstance(result, asyncio.CancelledError):
+                    continue
+                if isinstance(result, WebSocketDisconnect):
                     logger.info("[GEMINI BRIDGE] ESP32 WebSocket disconnected")
+                elif isinstance(result, BaseException):
+                    bridge_failed = True
+                    logger.warning(
+                        "[GEMINI BRIDGE] %s ended with %s: %s",
+                        task.get_name(),
+                        type(result).__name__,
+                        result,
+                    )
 
             if bridge_failed:
                 try:
