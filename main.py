@@ -28,7 +28,7 @@ GEMINI_LIVE_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_LIVE_WS_HOST = "generativelanguage.googleapis.com"
 GEMINI_LIVE_WS_PATH = "/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent"
 
-# 100 ms of 16 kHz 16-bit mono silence (3200 zero bytes) for 90s keepalive
+# 100 ms of 16 kHz 16-bit mono silence (3200 zero bytes) for idle-only keepalive
 _SILENT_PCM_100MS_JSON = json.dumps(
     {
         "realtimeInput": {
@@ -136,7 +136,8 @@ async def gemini_live_bridge(websocket: WebSocket):
     current_resume_handle = ""
     bridge_failed = False
     setup_done = False
-    last_client_send = time.monotonic()
+    gemini_busy = False
+    last_activity = time.monotonic()
 
     logger.info("[GEMINI BRIDGE] ESP32 connected; opening Gemini Live socket")
 
@@ -153,7 +154,7 @@ async def gemini_live_bridge(websocket: WebSocket):
             logger.info("[GEMINI BRIDGE] Gemini Live connected")
 
             async def esp_to_gemini():
-                nonlocal current_resume_handle, last_client_send
+                nonlocal current_resume_handle, last_activity
                 while True:
                     message = await websocket.receive()
                     msg_type = message.get("type")
@@ -180,7 +181,7 @@ async def gemini_live_bridge(websocket: WebSocket):
                         except (TypeError, json.JSONDecodeError):
                             pass
                         await gemini_ws.send(outgoing)
-                        last_client_send = time.monotonic()
+                        last_activity = time.monotonic()
                     elif message.get("bytes") is not None:
                         raw_bytes = message["bytes"]
                         try:
@@ -191,22 +192,24 @@ async def gemini_live_bridge(websocket: WebSocket):
                                 await gemini_ws.send(raw_bytes)
                         except UnicodeDecodeError:
                             await gemini_ws.send(raw_bytes)
-                        last_client_send = time.monotonic()
+                        last_activity = time.monotonic()
 
             async def keepalive_to_gemini():
-                nonlocal last_client_send
+                nonlocal last_activity
                 while True:
                     await asyncio.sleep(15.0)
-                    if setup_done and (time.monotonic() - last_client_send >= KEEPALIVE_IDLE_SECONDS):
+                    # Only send keepalive when completely idle (never during Gemini call/speech/tool use)
+                    if setup_done and not gemini_busy and (time.monotonic() - last_activity >= KEEPALIVE_IDLE_SECONDS):
                         await gemini_ws.send(_SILENT_PCM_100MS_JSON)
-                        last_client_send = time.monotonic()
-                        logger.info("[GEMINI BRIDGE] Sent 100ms silent keepalive to prevent inactivity timeout")
+                        last_activity = time.monotonic()
+                        logger.info("[GEMINI BRIDGE] Idle 90s -> sent 100ms silent keepalive")
 
             async def gemini_to_esp():
-                nonlocal setup_done
+                nonlocal setup_done, gemini_busy, last_activity
                 pcm_accumulator = bytearray()
                 try:
                     async for message in gemini_ws:
+                        last_activity = time.monotonic()
                         text_msg = None
                         if isinstance(message, bytes):
                             try:
@@ -217,6 +220,7 @@ async def gemini_live_bridge(websocket: WebSocket):
                                 text_msg = None
                             if text_msg is None:
                                 if len(message) >= 4:
+                                    gemini_busy = True
                                     await websocket.send_bytes(message)
                                 continue
                         else:
@@ -231,6 +235,7 @@ async def gemini_live_bridge(websocket: WebSocket):
                             continue
 
                         if "error" in payload:
+                            gemini_busy = False
                             err_text = json.dumps(payload["error"], ensure_ascii=False).lower()
                             if ("requested entity was not found" in err_text or
                                     "already connected to an existing client" in err_text):
@@ -245,12 +250,17 @@ async def gemini_live_bridge(websocket: WebSocket):
 
                         if "setupComplete" in payload:
                             setup_done = True
+                            gemini_busy = False
                             logger.info("[GEMINI BRIDGE] setupComplete -> ESP32")
                             await websocket.send_text(stripped)
                             continue
 
+                        if "toolCall" in payload:
+                            gemini_busy = True
+
                         sc = payload.get("serverContent") or {}
                         if sc.get("interrupted"):
+                            gemini_busy = False
                             pcm_accumulator.clear()
                             control_json = _build_lightweight_control_json(payload)
                             if control_json:
@@ -258,11 +268,20 @@ async def gemini_live_bridge(websocket: WebSocket):
                             logger.info("[GEMINI BRIDGE] interruption forwarded; stale PCM discarded")
                             continue
 
+                        is_turn_complete = bool(sc.get("turnComplete"))
+                        if sc.get("outputTranscription"):
+                            gemini_busy = True
+
+                        # Forward control/transcript before audio EXCEPT on turnComplete
+                        # (on turnComplete, flush final PCM first so ESP32 never drops trailing words)
                         control_json = _build_lightweight_control_json(payload)
-                        if control_json:
+                        if control_json and not is_turn_complete:
                             await websocket.send_text(control_json)
 
                         audio_payloads = list(dict.fromkeys(_find_audio_payloads(payload)))
+                        if audio_payloads:
+                            gemini_busy = True
+
                         for audio_b64, mime in audio_payloads:
                             try:
                                 pcm = base64.b64decode(audio_b64, validate=False)
@@ -272,10 +291,6 @@ async def gemini_live_bridge(websocket: WebSocket):
 
                             if len(pcm) >= 2:
                                 if len(pcm) & 1:
-                                    logger.warning(
-                                        "[GEMINI BRIDGE] Ignoring odd trailing PCM byte (payload=%d)",
-                                        len(pcm),
-                                    )
                                     pcm = pcm[:-1]
                                 pcm_accumulator.extend(pcm)
 
@@ -284,12 +299,15 @@ async def gemini_live_bridge(websocket: WebSocket):
                                     del pcm_accumulator[:2048]
                                     await websocket.send_bytes(chunk)
 
-                        sc = payload.get("serverContent") or {}
-                        if sc.get("turnComplete") and pcm_accumulator:
-                            even_len = len(pcm_accumulator) & ~1
-                            if even_len:
-                                await websocket.send_bytes(bytes(pcm_accumulator[:even_len]))
-                            pcm_accumulator.clear()
+                        if is_turn_complete:
+                            if pcm_accumulator:
+                                even_len = len(pcm_accumulator) & ~1
+                                if even_len:
+                                    await websocket.send_bytes(bytes(pcm_accumulator[:even_len]))
+                                pcm_accumulator.clear()
+                            if control_json:
+                                await websocket.send_text(control_json)
+                            gemini_busy = False
                 except websockets.exceptions.ConnectionClosed as exc:
                     reason = str(getattr(exc, "reason", "") or "")
                     code = getattr(exc, "code", None)
