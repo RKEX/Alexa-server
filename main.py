@@ -1,5 +1,6 @@
 import os
 import json
+import time
 import base64
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
@@ -26,6 +27,20 @@ GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live")
 GEMINI_LIVE_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_LIVE_WS_HOST = "generativelanguage.googleapis.com"
 GEMINI_LIVE_WS_PATH = "/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent"
+
+# 100 ms of 16 kHz 16-bit mono silence (3200 zero bytes) for 90s keepalive
+_SILENT_PCM_100MS_JSON = json.dumps(
+    {
+        "realtimeInput": {
+            "audio": {
+                "data": base64.b64encode(bytes(3200)).decode("ascii"),
+                "mimeType": "audio/pcm;rate=16000",
+            }
+        }
+    },
+    separators=(",", ":"),
+)
+KEEPALIVE_IDLE_SECONDS = 90.0
 
 
 def _find_audio_payloads(node):
@@ -74,8 +89,6 @@ def _build_lightweight_control_json(payload: dict) -> str | None:
 
 
 # Keep only one active ESP32 -> Gemini bridge in this Render worker.
-# A reconnecting ESP32 must not leave an older Gemini socket holding the same
-# Live session/resumption handle.
 _active_bridge_task = None
 _active_bridge_websocket = None
 _invalid_resume_handles: set[str] = set()
@@ -103,7 +116,6 @@ async def gemini_live_bridge(websocket: WebSocket):
             pass
         previous_task.cancel()
         await asyncio.gather(previous_task, return_exceptions=True)
-        # Give Gemini a short moment to release the previous BidiGenerateContent socket.
         await asyncio.sleep(0.35)
 
     if not GEMINI_LIVE_API_KEY:
@@ -123,6 +135,8 @@ async def gemini_live_bridge(websocket: WebSocket):
     )
     current_resume_handle = ""
     bridge_failed = False
+    setup_done = False
+    last_client_send = time.monotonic()
 
     logger.info("[GEMINI BRIDGE] ESP32 connected; opening Gemini Live socket")
 
@@ -139,7 +153,7 @@ async def gemini_live_bridge(websocket: WebSocket):
             logger.info("[GEMINI BRIDGE] Gemini Live connected")
 
             async def esp_to_gemini():
-                nonlocal current_resume_handle
+                nonlocal current_resume_handle, last_client_send
                 while True:
                     message = await websocket.receive()
                     msg_type = message.get("type")
@@ -148,8 +162,6 @@ async def gemini_live_bridge(websocket: WebSocket):
 
                     if message.get("text") is not None:
                         outgoing = message["text"]
-                        # If Gemini rejected a prior resume handle, strip only that handle
-                        # and start a fresh Live session instead of retrying the same failure.
                         try:
                             parsed = json.loads(outgoing)
                             setup = parsed.get("setup") if isinstance(parsed, dict) else None
@@ -168,9 +180,9 @@ async def gemini_live_bridge(websocket: WebSocket):
                         except (TypeError, json.JSONDecodeError):
                             pass
                         await gemini_ws.send(outgoing)
+                        last_client_send = time.monotonic()
                     elif message.get("bytes") is not None:
                         raw_bytes = message["bytes"]
-                        # ESP32 sends JSON as text; preserve binary PCM/other frames as binary.
                         try:
                             text_frame = raw_bytes.decode("utf-8")
                             if text_frame.lstrip().startswith("{"):
@@ -179,8 +191,19 @@ async def gemini_live_bridge(websocket: WebSocket):
                                 await gemini_ws.send(raw_bytes)
                         except UnicodeDecodeError:
                             await gemini_ws.send(raw_bytes)
+                        last_client_send = time.monotonic()
+
+            async def keepalive_to_gemini():
+                nonlocal last_client_send
+                while True:
+                    await asyncio.sleep(15.0)
+                    if setup_done and (time.monotonic() - last_client_send >= KEEPALIVE_IDLE_SECONDS):
+                        await gemini_ws.send(_SILENT_PCM_100MS_JSON)
+                        last_client_send = time.monotonic()
+                        logger.info("[GEMINI BRIDGE] Sent 100ms silent keepalive to prevent inactivity timeout")
 
             async def gemini_to_esp():
+                nonlocal setup_done
                 pcm_accumulator = bytearray()
                 try:
                     async for message in gemini_ws:
@@ -213,7 +236,6 @@ async def gemini_live_bridge(websocket: WebSocket):
                                     "already connected to an existing client" in err_text):
                                 if current_resume_handle:
                                     _invalid_resume_handles.add(current_resume_handle)
-                                    # Bound the set so old session handles don't grow forever.
                                     if len(_invalid_resume_handles) > 32:
                                         _invalid_resume_handles.clear()
                                 logger.warning("[GEMINI BRIDGE] Gemini rejected the resume/session; next reconnect will use a fresh session")
@@ -222,14 +244,13 @@ async def gemini_live_bridge(websocket: WebSocket):
                             continue
 
                         if "setupComplete" in payload:
+                            setup_done = True
                             logger.info("[GEMINI BRIDGE] setupComplete -> ESP32")
                             await websocket.send_text(stripped)
                             continue
 
                         sc = payload.get("serverContent") or {}
                         if sc.get("interrupted"):
-                            # Gemini has accepted a user barge-in. Never flush the
-                            # previous assistant turn's pending PCM after this point.
                             pcm_accumulator.clear()
                             control_json = _build_lightweight_control_json(payload)
                             if control_json:
@@ -237,10 +258,6 @@ async def gemini_live_bridge(websocket: WebSocket):
                             logger.info("[GEMINI BRIDGE] interruption forwarded; stale PCM discarded")
                             continue
 
-                        # Forward transcript/control FIRST. The ESP32 uses a fresh
-                        # outputTranscription event to release its barge-in audio gate;
-                        # if PCM arrives first, the valid first chunk of the new reply
-                        # is incorrectly dropped (or stale audio can leak through).
                         control_json = _build_lightweight_control_json(payload)
                         if control_json:
                             await websocket.send_text(control_json)
@@ -253,8 +270,6 @@ async def gemini_live_bridge(websocket: WebSocket):
                                 logger.warning("[GEMINI BRIDGE] Audio base64 decode failed: %s", exc)
                                 continue
 
-                            # Gemini Live audio is 16-bit PCM. Keep sample boundaries
-                            # intact even if a provider payload is split unusually.
                             if len(pcm) >= 2:
                                 if len(pcm) & 1:
                                     logger.warning(
@@ -264,10 +279,6 @@ async def gemini_live_bridge(websocket: WebSocket):
                                     pcm = pcm[:-1]
                                 pcm_accumulator.extend(pcm)
 
-                                # Emit fixed-size, sample-aligned frames. Do NOT flush
-                                # a short tail merely because a metadata/transcription
-                                # event arrived without audio; that creates irregular
-                                # tiny network writes and avoidable playback jitter.
                                 while len(pcm_accumulator) >= 2048:
                                     chunk = bytes(pcm_accumulator[:2048])
                                     del pcm_accumulator[:2048]
@@ -275,8 +286,6 @@ async def gemini_live_bridge(websocket: WebSocket):
 
                         sc = payload.get("serverContent") or {}
                         if sc.get("turnComplete") and pcm_accumulator:
-                            # A turn boundary is the correct place to send the final
-                            # partial frame. Preserve 16-bit PCM alignment.
                             even_len = len(pcm_accumulator) & ~1
                             if even_len:
                                 await websocket.send_bytes(bytes(pcm_accumulator[:even_len]))
@@ -299,22 +308,22 @@ async def gemini_live_bridge(websocket: WebSocket):
                         )
                     raise
 
-            forward_tasks = {
+            forward_tasks = [
                 asyncio.create_task(esp_to_gemini(), name="esp_to_gemini"),
                 asyncio.create_task(gemini_to_esp(), name="gemini_to_esp"),
-            }
-            done, pending = await asyncio.wait(
-                forward_tasks,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
+                asyncio.create_task(keepalive_to_gemini(), name="keepalive_to_gemini"),
+            ]
+            try:
+                done, pending = await asyncio.wait(
+                    forward_tasks,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                for task in forward_tasks:
+                    if not task.done():
+                        task.cancel()
+                task_results = await asyncio.gather(*forward_tasks, return_exceptions=True)
 
-            # One direction ending means the duplex bridge is no longer usable.
-            # Cancel the sibling, then gather BOTH tasks so every exception is
-            # retrieved (including the task that completed first).
-            for task in pending:
-                task.cancel()
-
-            task_results = await asyncio.gather(*forward_tasks, return_exceptions=True)
             for task, result in zip(forward_tasks, task_results):
                 if isinstance(result, asyncio.CancelledError):
                     continue
@@ -338,8 +347,8 @@ async def gemini_live_bridge(websocket: WebSocket):
     except WebSocketDisconnect:
         logger.info("[GEMINI BRIDGE] ESP32 disconnected")
     except asyncio.CancelledError:
-        logger.info("[GEMINI BRIDGE] Older bridge cancelled during reconnect cleanup")
-        raise
+        logger.info("[GEMINI BRIDGE] Older bridge cancelled cleanly during reconnect")
+        return
     except Exception as exc:
         logger.exception("[GEMINI BRIDGE] Bridge error: %s", exc)
         try:
@@ -348,7 +357,6 @@ async def gemini_live_bridge(websocket: WebSocket):
             pass
     finally:
         logger.info("[GEMINI BRIDGE] Session closed")
-        # An old bridge's finally block must never clear a newer active connection.
         if _active_bridge_task is current_task:
             _active_bridge_task = None
             _active_bridge_websocket = None
@@ -720,7 +728,6 @@ _bhoonidhi_auth_lock = asyncio.Lock()
 
 async def _bhoonidhi_token(force_refresh: bool=False):
     global _bhoonidhi_access_token, _bhoonidhi_refresh_token, _bhoonidhi_token_expires_at
-    import time
     async with _bhoonidhi_auth_lock:
         if (not force_refresh and _bhoonidhi_access_token and time.time() < (_bhoonidhi_token_expires_at - 60)):
             return _bhoonidhi_access_token
