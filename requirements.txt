@@ -5,3 +5,7 @@ python-dotenv
 pygeomag
 google-generativeai
 websockets
+edge-tts
+ytmusicapi
+yt-dlp
+google-api-python-client
