@@ -4,6 +4,7 @@ httpx
 python-dotenv
 pygeomag
 google-genai
+google-generativeai
 websockets
 edge-tts
 ytmusicapi
