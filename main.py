@@ -1,10 +1,12 @@
 import os
+import re
 import json
 import time
 import base64
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
-import google.generativeai as genai
+from pydantic import BaseModel
+from google import genai
 import httpx
 import urllib.parse
 import logging
@@ -381,6 +383,30 @@ async def gemini_live_bridge(websocket: WebSocket):
 
 
 # ============================================================
+# 🔐 GOD'S EYE PASSCODE AUTH (.env)
+# ============================================================
+GOD_MODE_PASSCODE = os.getenv("GOD_MODE_PASSCODE", "").strip().lower()
+if not GOD_MODE_PASSCODE:
+    logger.warning("⚠️ GOD_MODE_PASSCODE is not set in .env! God Mode auth will deny all attempts.")
+
+
+class GodAuthRequest(BaseModel):
+    passcode: str = ""
+
+
+@app.post("/api/godseye/verify")
+async def verify_god_mode_passcode(req: GodAuthRequest):
+    if not GOD_MODE_PASSCODE:
+        return {"authorized": False, "error": "GOD_MODE_PASSCODE not configured on server"}
+
+    spoken = (req.passcode or "").strip().lower()
+    pattern = rf"(?<!\w){re.escape(GOD_MODE_PASSCODE)}(?!\w)"
+    authorized = bool(spoken and re.search(pattern, spoken))
+    logger.info("[GOD AUTH] Verification attempt: %s", "AUTHORIZED" if authorized else "DENIED")
+    return {"authorized": authorized}
+
+
+# ============================================================
 # ⚙️ GLOBAL CONFIG & SCIENCE ENGINE
 # ============================================================
 DEFAULT_CITY = os.getenv("DEFAULT_CITY", "Barasat")
@@ -388,7 +414,7 @@ DEFAULT_PIN = os.getenv("DEFAULT_PIN", "700124")
 
 
 @app.api_route("/health", methods=["GET", "HEAD"])
-async def health_check(): 
+async def health_check():
     return {"status": "ok", "role": "Data API Hub for Gemini Live"}
 
 
@@ -992,11 +1018,12 @@ async def science_query(q: str, city: str="Barasat"):
     }
 
 
-GEMINI_GODS_EYE_KEY = os.getenv("GEMINI_GODS_EYE_KEY")
+GEMINI_GODS_EYE_KEY = os.getenv("GEMINI_GODS_EYE_KEY", "").strip()
+GODS_EYE_TEXT_MODEL = os.getenv("GODS_EYE_TEXT_MODEL", "gemini-3.5-flash-lite")
 if GEMINI_GODS_EYE_KEY:
-    genai.configure(api_key=GEMINI_GODS_EYE_KEY)
-    gods_eye_model = genai.GenerativeModel('gemini-3.5-flash-lite') 
+    gods_eye_client = genai.Client(api_key=GEMINI_GODS_EYE_KEY)
 else:
+    gods_eye_client = None
     logger.warning("❌ GEMINI_GODS_EYE_KEY is missing in .env!")
 
 
@@ -1005,32 +1032,32 @@ async def fetch_active_flights(city: str):
         loc = await geocode_place(city)
         lat = loc["latitude"]
         lon = loc["longitude"]
-        
+
         lamin = lat - 0.5
         lamax = lat + 0.5
         lomin = lon - 0.5
         lomax = lon + 0.5
-        
+
         url = f"https://opensky-network.org/api/states/all?lamin={lamin}&lomin={lomin}&lamax={lamax}&lomax={lomax}"
-        
+
         async with httpx.AsyncClient(timeout=20.0) as client:
             response = await client.get(url)
             if response.status_code != 200:
                 return None
             data = response.json()
             states = data.get("states")
-            
+
             if not states:
                 return "No active aircraft detected in the sector."
-            
+
             flight_info = []
-            for state in states[:15]: 
+            for state in states[:15]:
                 callsign = str(state[1]).strip() or "UNKNOWN"
                 country = str(state[2]).strip()
                 altitude = str(state[7]) + "m" if state[7] else "UNKNOWN"
                 velocity = str(state[9]) + "m/s" if state[9] else "UNKNOWN"
                 flight_info.append(f"Callsign: {callsign}, Origin: {country}, Alt: {altitude}, Speed: {velocity}")
-            
+
             return "\n".join(flight_info)
     except Exception as e:
         logger.error(f"[God's Eye] Flight fetch error: {e}")
@@ -1039,11 +1066,11 @@ async def fetch_active_flights(city: str):
 
 @app.get("/api/godseye/airspace")
 async def scan_airspace(city: str="London"):
-    if not GEMINI_GODS_EYE_KEY:
+    if not gods_eye_client:
         return {"success": False, "answer": "God's Eye core offline. Missing Gemini API Key."}
-    
+
     raw_flight_data = await fetch_active_flights(city)
-    
+
     if not raw_flight_data or "No active aircraft" in raw_flight_data:
         return {
             "success": True,
@@ -1052,27 +1079,30 @@ async def scan_airspace(city: str="London"):
         }
 
     prompt = f"""
-    You are 'God's Eye', a highly advanced, tactical, and robotic surveillance AI. 
+    You are 'God's Eye', a highly advanced, tactical, and robotic surveillance AI.
     Analyze the following raw flight data currently over {city.upper()}.
-    
+
     Raw Data:
     {raw_flight_data}
-    
+
     Instructions:
     1. Speak like a military intelligence AI (e.g., J.A.R.V.I.S or God's Eye).
     2. Give a brief, sharp, and intimidating summary of the airspace.
     3. Mention the total number of contacts and highlight 1 or 2 notable ones.
     4. Keep it under 3 sentences. No conversational filler.
     """
-    
+
     try:
-        response = gods_eye_model.generate_content(prompt)
-        tactical_report = response.text.replace("*", "").strip()
-        
+        response = await gods_eye_client.aio.models.generate_content(
+            model=GODS_EYE_TEXT_MODEL,
+            contents=prompt,
+        )
+        tactical_report = (response.text or "").replace("*", "").strip()
+
         return {
             "success": True,
             "api": "OpenSky+Gemini",
-            "answer": tactical_report
+            "answer": tactical_report or "God's Eye scan complete."
         }
     except Exception as e:
         logger.error(f"[God's Eye] Gemini Error: {e}")
